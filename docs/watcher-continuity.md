@@ -48,6 +48,8 @@ Pi also settles an arm child on its process exit event, not only on stdio close,
 If a complete actionable line arrives while those pipes drain after exit, it replaces the provisional failure retry and takes the ordinary actionable restoration path.
 A failed follow-up never cancels continuity restoration.
 
+OpenCode 2 keeps one continuity chain per Firstmate home. Each chain keeps the session and location that started it for retries, successors and delayed prompts. Another location in the same home can observe that chain's readiness. The adapter checks the current ownership before rearming, confirming a wake handoff and sending a prompt. When ownership is temporarily unresolved, it uses the bounded retry budget and leaves the wake pending if the budget runs out. A confirmed move out or plugin disposal cancels the chain and retains its arm slot until the child actually exits. [OpenCode guard scope](turnend-guard.md#harness-integrations) owns the directory and workspace matching rule.
+
 ### Pi session replacement
 
 Pi same-process session replacement follows the generation-owner contract in `.pi/extensions/fm-primary-pi-watch.ts`:
