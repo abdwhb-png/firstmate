@@ -5076,9 +5076,6 @@ printf 'armed\n' >> "${FM_ARM_LOG:?}"
 printf 'watcher: healthy pid=1 (beacon 0s)\n'
 SH
   chmod +x "$repo/bin/fm-watch-arm.sh"
-  # The OpenCode 2.0.x plugin context carries the project only as
-  # ctx.location.project.directory, so this fixture deliberately omits every
-  # other directory field.
   out=$(PLUGIN="$plugin" WORKTREE="$repo" FM_HOME="$home" FM_ARM_LOG="$log" node 2>&1 <<'EOF'
 import { existsSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -5094,9 +5091,9 @@ async function* stream() {
   }
 }
 const ctx = {
-  location: { project: { directory: process.env.WORKTREE } },
+  location: { directory: process.env.WORKTREE, project: { directory: process.env.WORKTREE } },
   event: { subscribe: () => stream() },
-  session: { prompt: async () => {} },
+  session: { get: async () => ({ location: { directory: process.env.WORKTREE } }), prompt: async () => {} },
 };
 writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
 const mod = await import(pathToFileURL(process.env.PLUGIN).href);
@@ -5143,9 +5140,9 @@ async function* stream() {
   await new Promise(() => {});
 }
 const ctx = {
-  location: { project: { directory: process.env.WORKTREE } },
+  location: { directory: process.env.WORKTREE, project: { directory: process.env.WORKTREE } },
   event: { subscribe: () => stream() },
-  session: { prompt: async (arg) => { calls.push(arg); } },
+  session: { get: async () => ({ location: { directory: process.env.WORKTREE } }), prompt: async (arg) => { calls.push(arg); } },
 };
 const mod = await import(pathToFileURL(process.env.PLUGIN).href);
 mod.default.setup(ctx);
@@ -6096,7 +6093,7 @@ try {
 EOF
 )
   status=$?
-  expect_code 0 "$status" "OpenCode close handler must verify session-lock ownership before successor launch"
+  expect_code 0 "$status" "OpenCode close handler must verify session-lock ownership before successor launch: $out"
   [ -z "$out" ] || fail "OpenCode close lock test printed output: $out"
   pass "OpenCode close handler verifies session-lock ownership before successor launch"
 }
@@ -6362,6 +6359,10 @@ test_pi_process_exit_cleanup_stops_arm_child
 test_opencode_plugin_package_boundary_is_explicit_esm
 test_opencode_primary_watch_plugin_uses_effective_state_home
 test_opencode2_watch_plugin_arms_on_interrupted_turn_but_not_shutdown
+node "$ROOT/tests/opencode-v2-primary-scope.mjs" "$TMP_ROOT/opencode2-watch-scope" watcher || fail "OpenCode 2 watcher session scope"
+pass "OpenCode 2 watcher refuses foreign sessions before arm"
+node "$ROOT/tests/opencode-v2-watch-continuity.mjs" "$TMP_ROOT/opencode2-watch-continuity" || fail "OpenCode 2 watcher continuity across locations"
+pass "OpenCode 2 watcher preserves home continuity, pending wakes and retirement ownership"
 test_opencode2_sessionstart_nudge_prompts_with_flat_session_shape
 test_opencode2_seatbelts_block_only_the_shell_tool
 test_opencode2_prompt_session_never_resends_after_a_failed_attempt

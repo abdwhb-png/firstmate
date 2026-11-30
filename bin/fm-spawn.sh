@@ -6988,109 +6988,70 @@ EOF
     # from its pre-port behavior; only the plugin SHAPE is version-gated.
     mkdir -p "$WT/.opencode/plugins"
     if [ "$OPENCODE_MAJOR" -ge 2 ]; then
+      oc_busy_dir=$(cd "$WT" && pwd -P) || exit 1
+      oc_busy_adapter="$FM_ROOT/.opencode/plugins/lib/fm-opencode2.js"
+      if command -v cygpath >/dev/null 2>&1; then
+        oc_busy_dir=$(cygpath -aw "$oc_busy_dir") || exit 1
+        oc_busy_adapter=$(cygpath -aw "$oc_busy_adapter") || exit 1
+      fi
       cat >"$WT/.opencode/plugins/fm-busy-state.js" <<EOF
-// Firstmate semantic busy-state events + turn-end notification; written by
-// fm-spawn under the contract owned by bin/fm-busy-lib.sh.
-// Semantic state comes from OpenCode 2's session.execution.started and terminal
-// session.execution.* events, with the OpenCode 1 session.status/session.idle
-// names retained as legacy inputs. Scoping latches the first session that
-// reports activity and ignores other sessions until the latched session settles,
-// so a child's terminal event can never clear the worker's busy state. The
-// turn-ended touch stays the watcher's wake NOTIFICATION, never current-state
-// truth. Every event applies strictly in emission order through one queue
-// shared by the server hook and the setup subscription: the record serializes
-// only on its lock, so a turn's terminal busy - emitted a millisecond before
-// its idle, delivered without awaiting this hook - would otherwise be free to
-// win the last write and leave an idle worker recorded busy.
+// Semantic records are owned by fm-busy-lib.sh. The marker is a wake
+// notification. Native setup serializes lookup, state writes and notification.
 import { execFile } from "node:child_process";
+import { pathToFileURL } from "node:url";
+const {
+  createSessionScope, eventSessionID, eventType, executionTerminated,
+  sameLocation, setupEventSubscription,
+} = await import(pathToFileURL("$(json_escape "$oc_busy_adapter")").href);
+const workerLocation = { directory: "$(json_escape "$oc_busy_dir")" };
 const notifyTurnEnd = $busy_notify_turnend;
 const busyEvent = (state, event) =>
   new Promise((resolve) => {
-    execFile("$FM_ROOT/bin/fm-busy-event.sh", [
-      "apply", "$STATE_REAL", "$ID", state,
+    execFile("$(json_escape "$FM_ROOT/bin/fm-busy-event.sh")", [
+      "apply", "$(json_escape "$STATE_REAL")", "$ID", state,
       "--gen", "$BUSY_GEN", "--source", "opencode-plugin", "--event", event,
     ], () => resolve());
   });
 const touchTurnEnded = () =>
   new Promise((resolve) => {
-    execFile("touch", ["$TURNEND"], () => resolve());
+    execFile("touch", ["$(json_escape "$TURNEND")"], () => resolve());
   });
-const eventType = (event) => event && (event.type || event.name) || "";
-const eventProperties = (event) => event && (event.properties || event.data) || {};
-const sessionID = (event) => {
-  const properties = eventProperties(event);
-  return properties.sessionID || properties.sessionId || (properties.session && properties.session.id) || properties.id || "";
-};
-const setupEventSubscription = (ctx, handler) => {
-  if (!ctx || !ctx.event || !ctx.event.subscribe) return false;
-  const controller = new AbortController();
-  void (async () => {
-    try {
-      const stream = await ctx.event.subscribe({ signal: controller.signal, onActivity() {} });
-      for await (const event of stream) await handler(event);
-    } catch {
-    }
-  })();
-  return true;
-};
-const makeHandler = () => {
-  let activeSession = null;
-  let queue = Promise.resolve();
-  const apply = async (event) => {
-    const type = eventType(event);
-    const id = sessionID(event);
-    if (type === "session.execution.started") {
-      if (activeSession === null) activeSession = id;
-      if (id === activeSession) await busyEvent("busy", "session-execution-started");
-      return;
-    }
-    if (type === "session.execution.succeeded" || type === "session.execution.interrupted" || type === "session.execution.failed") {
-      if (id === activeSession) {
-        activeSession = null;
-        await busyEvent("idle", type.replace(/\./g, "-"));
-      }
-      if (notifyTurnEnd) await touchTurnEnded();
-      return;
-    }
-    if (type === "session.status") {
-      const properties = eventProperties(event);
-      const statusType = properties.status && properties.status.type;
-      if (statusType === "busy" || statusType === "retry") {
-        if (activeSession === null) activeSession = id;
-        if (id === activeSession) await busyEvent("busy", "session-" + statusType);
-        return;
-      }
-      if (statusType === "idle" && id === activeSession) {
-        activeSession = null;
-        await busyEvent("idle", "session-status-idle");
-      }
-      return;
-    }
-    if (type === "session.idle") {
-      if (id === activeSession) {
-        activeSession = null;
-        await busyEvent("idle", "session-idle");
-      }
-      if (notifyTurnEnd) await touchTurnEnded();
-    }
-  };
-  return (event) => {
-    queue = queue.then(() => apply(event), () => apply(event));
-    return queue;
-  };
-};
-const handleEvent = makeHandler();
-export const FmBusyState = async () => {
-  return {
-    event: async ({ event }) => handleEvent(event),
-  };
-};
-
 export default {
   id: "fm.busy-state",
-  server: FmBusyState,
   setup(ctx) {
-    setupEventSubscription(ctx, handleEvent);
+    const scope = createSessionScope(ctx, "worker busy state");
+    if (!scope || !sameLocation(ctx.location, workerLocation)) return;
+    let activeSession = null;
+    return setupEventSubscription(ctx, async (event, signal) => {
+      const type = eventType(event);
+      const id = eventSessionID(event);
+      if (!id) return;
+      const started = type === "session.execution.started";
+      const terminal = executionTerminated(event);
+      const moved = type === "session.moved";
+      if (!started && !terminal && !moved) return;
+      if (moved && id !== activeSession) return;
+      const ownership = await scope.classify(id);
+      if (signal.aborted || ownership === "unknown") return;
+      if (ownership === "foreign") {
+        if (id === activeSession) {
+          activeSession = null;
+          await busyEvent("unknown", "session-moved");
+        }
+        return;
+      }
+      if (started) {
+        if (activeSession === null) activeSession = id;
+        if (id === activeSession) await busyEvent("busy", "session-execution-started");
+      }
+      if (terminal) {
+        if (id === activeSession) {
+          activeSession = null;
+          await busyEvent("idle", type.replace(/\./g, "-"));
+        }
+        if (notifyTurnEnd && !signal.aborted) await touchTurnEnded();
+      }
+    });
   },
 };
 EOF

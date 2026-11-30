@@ -1,23 +1,83 @@
-// Shared OpenCode 2 server-plugin adapters for Firstmate primary plugins.
+// Shared OpenCode 2 server-plugin adapters for Firstmate.
 // OpenCode 2 calls setup(ctx), exposes event streams through ctx.event.subscribe,
 // and exposes blocking tool hooks through ctx.tool.hook("execute.before", fn).
 
-export function setupEventSubscription(ctx, handler) {
-  if (!ctx?.event?.subscribe) return false;
+// Promise plugin setup returns a cleanup function to the host.
+export function setupEventSubscription(ctx, handler, onCleanup) {
   const controller = new AbortController();
+  const { signal } = controller;
+  const cleanup = () => {
+    if (signal.aborted) return;
+    controller.abort();
+    onCleanup?.();
+  };
   void (async () => {
     try {
-      const stream = await ctx.event.subscribe({
-        signal: controller.signal,
-        onActivity() {},
-      });
+      const stream = await ctx.event.subscribe({ signal, onActivity() {} });
       for await (const event of stream) {
-        await handler(event);
+        if (signal.aborted) break;
+        await handler(event, signal);
       }
     } catch {
+      // OpenCode may interrupt the subscription while unloading the plugin.
+    } finally {
+      cleanup();
     }
   })();
-  return true;
+  return cleanup;
+}
+
+function identifier(value) {
+  return typeof value === "string" && value.length > 0;
+}
+
+function validLocation(location) {
+  return identifier(location?.directory) &&
+    (location.workspaceID === undefined || identifier(location.workspaceID));
+}
+
+export function sameLocation(left, right) {
+  return validLocation(left) && validLocation(right) &&
+    left.directory === right.directory && left.workspaceID === right.workspaceID;
+}
+
+export function createSessionScope(ctx, plugin) {
+  const location = ctx?.location;
+  if (!validLocation(location) || typeof ctx?.session?.get !== "function" || typeof ctx?.event?.subscribe !== "function") {
+    console.warn(`Firstmate ${plugin}: OpenCode location, session lookup or event subscription unavailable; session effects disabled`);
+    return null;
+  }
+  return {
+    async classify(sessionID) {
+      if (!identifier(sessionID)) return "unknown";
+      try {
+        const record = await ctx.session.get({ sessionID });
+        if (!validLocation(record?.location)) return "unknown";
+        if (!sameLocation(location, record.location)) return "foreign";
+        if (record.parentID === undefined) return "root";
+        return identifier(record.parentID) ? "child" : "unknown";
+      } catch {
+        return "unknown";
+      }
+    },
+  };
+}
+
+// Independent plugin imports can come from different paths within one server.
+const coordinatorKey = Symbol.for("firstmate.opencode2.watch-coordinators");
+const coordinators = (globalThis[coordinatorKey] ??= new Map());
+const locationKey = ({ directory, workspaceID }) => JSON.stringify([directory, workspaceID]);
+
+export function registerWatchCoordinator(location, ensureArmed) {
+  const key = locationKey(location);
+  coordinators.set(key, ensureArmed);
+  return () => {
+    if (coordinators.get(key) === ensureArmed) coordinators.delete(key);
+  };
+}
+
+export function watchCoordinator(location) {
+  return coordinators.get(locationKey(location));
 }
 
 export function setupToolExecuteBefore(ctx, handler) {
@@ -43,20 +103,13 @@ export function eventProperties(event) {
 }
 
 export function eventSessionID(event) {
-  const properties = eventProperties(event);
+  const properties = event?.properties ?? event?.data ?? {};
   return properties.sessionID ??
     properties.sessionId ??
     properties.session?.id ??
     properties.info?.id ??
     properties.id ??
     "";
-}
-
-function sessionIdentity(properties) {
-  const source = properties.info ?? properties.session ?? properties;
-  const id = source.id ?? properties.sessionID ?? properties.sessionId ?? "";
-  const parentID = source.parentID ?? source.parentId ?? properties.parentID ?? properties.parentId ?? "";
-  return { id, parentID };
 }
 
 // Every terminal execution event ends a turn: an interrupted or failed turn
@@ -68,42 +121,22 @@ const EXECUTION_ENDED = new Set([
   "session.execution.interrupted",
 ]);
 
-export function executionEnded(event) {
-  if (!EXECUTION_ENDED.has(eventType(event))) return false;
-  return eventProperties(event).reason !== "shutdown";
+export function executionTerminated(event) {
+  return EXECUTION_ENDED.has(eventType(event));
 }
 
-// Fire the turn-end signal on every ROOT (top-level) session's turn end and
-// skip only true child sessions. OpenCode 2's session.execution.* events fire
-// per session, so a turn that spawns a subagent also emits the child session's
-// terminal event. Child sessions are identified by the parent id OpenCode
-// carries on session lifecycle events (session.created/updated info.parentID),
-// learned here as they arrive; a session with a known or inline parent is a
-// child and never arms supervision or runs the blind-turn guard. Concurrent
-// top-level sessions each settle independently, so no root turn end is dropped.
-export function createTurnEndLatch() {
-  const childSessions = new Set();
-  const exemptSessions = new Set();
-  const latch = (event) => {
-    const { id, parentID } = sessionIdentity(eventProperties(event));
-    if (id && parentID) childSessions.add(id);
-    if (!executionEnded(event)) return "";
-    if (!id || parentID || childSessions.has(id)) return "";
-    return id;
+export function executionEnded(event) {
+  return executionTerminated(event) && eventProperties(event).reason !== "shutdown";
+}
+
+// Each successful guard prompt exempts the next eligible terminal event for
+// its own session. Native event IDs are handled separately from this state.
+export function turnEndExemption() {
+  const sessions = new Set();
+  return {
+    exempt: (sessionID) => sessions.add(sessionID),
+    consume: (sessionID) => sessions.delete(sessionID),
   };
-  // Turn-end exemption, keyed by session id. A blind-turn follow-up queued for
-  // one session re-prompts it, which emits another terminal event; exempt only
-  // that session's next terminal event so a concurrent session never consumes
-  // another session's exemption and always runs its own supervision check.
-  latch.exempt = (sessionID) => {
-    if (sessionID) exemptSessions.add(sessionID);
-  };
-  latch.consume = (sessionID) => {
-    if (!sessionID || !exemptSessions.has(sessionID)) return false;
-    exemptSessions.delete(sessionID);
-    return true;
-  };
-  return latch;
 }
 
 // OpenCode 2's execute.before event carries the model-visible tool name and

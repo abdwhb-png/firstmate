@@ -2715,6 +2715,8 @@ test_codex_hook_uses_process_pwd_when_payload_cwd_is_outside_root
 test_codex_hook_ignores_nested_git_root_guard
 test_codex_hook_preserves_streams_without_login_logout_output
 test_opencode_plugin_anchors_guard_to_worktree
+node "$ROOT/tests/opencode-v2-primary-scope.mjs" "$TMP_ROOT/opencode2-scope" || fail "OpenCode 2 primary session scope"
+pass "OpenCode 2 guard and startup nudge only act on owned sessions"
 test_pi_extension_injects_once_per_logical_agent_run
 test_pi_extension_retries_after_followup_delivery_failure
 test_pi_extension_keeps_marker_of_live_ancestor_session

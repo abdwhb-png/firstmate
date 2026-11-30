@@ -279,14 +279,13 @@ oc_idle() {  # <sessionID>
   printf '{"type":"session.idle","properties":{"sessionID":"%s"}}' "$1"
 }
 
-# OpenCode 2 emits turn lifecycle as session.execution.* rather than the
-# OpenCode 1 session.status/session.idle names; the busy-state plugin maps both.
+# OpenCode 2 emits native execution events through the setup subscription.
 oc_exec_started() {  # <sessionID>
-  printf '{"type":"session.execution.started","properties":{"sessionID":"%s"}}' "$1"
+  printf '{"type":"session.execution.started","data":{"sessionID":"%s"}}' "$1"
 }
 
 oc_exec_terminal() {  # <sessionID> <succeeded|interrupted|failed>
-  printf '{"type":"session.execution.%s","properties":{"sessionID":"%s"}}' "$2" "$1"
+  printf '{"type":"session.execution.%s","data":{"sessionID":"%s"}}' "$2" "$1"
 }
 
 # drive_oc_plugin_unordered <plugin-path> <events-json-lines...>: fire every
@@ -336,68 +335,6 @@ const calls = process.argv.slice(2).map((arg) => {
   return p;
 });
 await drain(calls);
-EOF
-}
-
-# drive_oc_plugin_setup_entry <plugin-path> <server-event> <setup-event>:
-# fire <server-event> through the OpenCode 2 plugin's server hook without
-# awaiting, deliver <setup-event> through the default export's setup()
-# event.subscribe stream, and drain applies last-queued-first like
-# drive_oc_plugin_unordered. Both entry points share one ordered queue and one
-# session latch, so the setup event must apply after the server event's apply.
-drive_oc_plugin_setup_entry() {
-  local plugin=$1 server_ev=$2 setup_ev=$3
-  PLUGIN_PATH="$plugin" SERVER_EV="$server_ev" SETUP_EV="$setup_ev" node --input-type=module 2>&1 <<'EOF'
-import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
-const cp = createRequire(import.meta.url)("node:child_process");
-const realExecFile = cp.execFile;
-const pending = [];
-cp.execFile = (file, args, options, callback) => {
-  if (typeof options === "function") { callback = options; options = undefined; }
-  pending.push({ file, args, options, callback });
-};
-const runJob = (job) => new Promise((resolve) => {
-  const done = (...a) => { job.callback?.(...a); resolve(); };
-  if (job.options === undefined) realExecFile(job.file, job.args, done);
-  else realExecFile(job.file, job.args, job.options, done);
-});
-setTimeout(() => { console.error("drive_oc_plugin_setup_entry: drain timed out"); process.exit(1); }, 30000).unref();
-const mod = await import(pathToFileURL(process.env.PLUGIN_PATH).href);
-const hooks = await mod.FmBusyState({});
-const queued = [];
-const waiters = [];
-let delivered = false;
-let processed;
-const processedP = new Promise((r) => { processed = r; });
-// next() returning the queued event or parking on a waiter; the next() call
-// AFTER the delivered event means the subscription finished handling it, so
-// it resolves `processed` and parks forever (the test exits anyway).
-const stream = { [Symbol.asyncIterator]() { return { next() {
-  if (queued.length) return Promise.resolve({ value: queued.shift(), done: false });
-  if (delivered) { processed(); return new Promise(() => {}); }
-  return new Promise((r) => waiters.push(r));
-} }; } };
-await mod.default.setup({ event: { subscribe: () => stream } });
-const serverCall = Promise.resolve(hooks.event({ event: JSON.parse(process.env.SERVER_EV) }));
-serverCall.done = false;
-serverCall.then(() => { serverCall.done = true; }, () => { serverCall.done = true; });
-const event = JSON.parse(process.env.SETUP_EV);
-delivered = true;
-const waiter = waiters.shift();
-if (waiter) waiter({ value: event, done: false }); else queued.push(event);
-const calls = [serverCall, processedP];
-processedP.done = false;
-processedP.then(() => { processedP.done = true; }, () => { processedP.done = true; });
-while (true) {
-  for (let i = 0; !pending.length && calls.some((p) => !p.done) && i < 2000; i++) {
-    await new Promise((r) => setImmediate(r));
-  }
-  const job = pending.pop();
-  if (!job) break;
-  await runJob(job);
-}
-await Promise.all(calls);
 EOF
 }
 
@@ -500,18 +437,20 @@ SH
   plugin="$WT_DIR/.opencode/plugins/fm-busy-state.js"
   assert_present "$plugin" "opencode spawn did not write the busy-state plugin"
 
-  out=$(drive_oc_plugin "$plugin" "$(oc_exec_started ses_main)") || fail "exec-started drive failed: $out"
+  node "$ROOT/tests/opencode-v2-busy-scope.mjs" "$plugin" "$state" "$id" || fail "OpenCode 2 worker ownership"
+
+  out=$(node "$ROOT/tests/opencode-v2-busy-scope.mjs" "$plugin" "$state" "$id" "$(oc_exec_started ses_main)") || fail "exec-started drive failed: $out"
   out=$(classify opencode "$id" "$state")
   [ "$out" = "busy opencode-plugin" ] || fail "session.execution.started must classify 'busy opencode-plugin', got '$out'"
 
-  out=$(drive_oc_plugin "$plugin" \
+  out=$(node "$ROOT/tests/opencode-v2-busy-scope.mjs" "$plugin" "$state" "$id" \
     "$(oc_exec_started ses_main)" \
     "$(oc_exec_started ses_child)" \
     "$(oc_exec_terminal ses_child succeeded)") || fail "child-session exec drive failed: $out"
   out=$(classify opencode "$id" "$state")
   [ "$out" = "busy opencode-plugin" ] || fail "a child session's terminal event must not clear the worker, got '$out'"
 
-  out=$(drive_oc_plugin "$plugin" \
+  out=$(node "$ROOT/tests/opencode-v2-busy-scope.mjs" "$plugin" "$state" "$id" \
     "$(oc_exec_started ses_main)" \
     '{"type":"session.execution.succeeded","properties":{"session":{"parentID":"ses_main"}}}') \
     || fail "parent-keyed child exec drive failed: $out"
@@ -519,27 +458,27 @@ SH
   [ "$out" = "busy opencode-plugin" ] || fail "a child event carrying only its parent's id must not settle the parent, got '$out'"
 
   rm -f "$state/$id.turn-ended"
-  out=$(drive_oc_plugin "$plugin" \
+  out=$(node "$ROOT/tests/opencode-v2-busy-scope.mjs" "$plugin" "$state" "$id" \
     "$(oc_exec_started ses_main)" \
     "$(oc_exec_terminal ses_main succeeded)") || fail "exec-succeeded drive failed: $out"
   [ -f "$state/$id.turn-ended" ] || fail "session.execution.succeeded no longer touches the notification marker"
   out=$(classify opencode "$id" "$state")
   [ "$out" = "idle opencode-plugin" ] || fail "the latched session's terminal event must classify idle, got '$out'"
 
-  out=$(drive_oc_plugin "$plugin" \
+  out=$(node "$ROOT/tests/opencode-v2-busy-scope.mjs" "$plugin" "$state" "$id" \
     "$(oc_exec_started ses_main)" \
     "$(oc_exec_terminal ses_main interrupted)") || fail "exec-interrupted drive failed: $out"
   out=$(classify opencode "$id" "$state")
   [ "$out" = "idle opencode-plugin" ] || fail "session.execution.interrupted must settle the latched session to idle, got '$out'"
 
-  out=$(drive_oc_plugin "$plugin" \
+  out=$(node "$ROOT/tests/opencode-v2-busy-scope.mjs" "$plugin" "$state" "$id" \
     "$(oc_exec_started ses_main)" \
     "$(oc_exec_terminal ses_main failed)") || fail "exec-failed drive failed: $out"
   out=$(classify opencode "$id" "$state")
   [ "$out" = "idle opencode-plugin" ] || fail "session.execution.failed must settle the latched session to idle, got '$out'"
 
   rm -f "$state/$id.turn-ended"
-  out=$(drive_oc_plugin "$plugin" \
+  out=$(node "$ROOT/tests/opencode-v2-busy-scope.mjs" "$plugin" "$state" "$id" \
     "$(oc_exec_started ses2)" \
     "$(oc_exec_terminal ses_other succeeded)") || fail "other-session terminal drive failed: $out"
   [ -f "$state/$id.turn-ended" ] || fail "the marker touch must stay a notification for every session.execution terminal event"
@@ -609,25 +548,13 @@ SH
   assert_present "$plugin" "opencode spawn did not write the busy-state plugin"
 
   rm -f "$state/$id.turn-ended"
-  out=$(drive_oc_plugin_unordered "$plugin" \
+  out=$(node "$ROOT/tests/opencode-v2-busy-scope.mjs" "$plugin" "$state" "$id" \
     "$(oc_exec_started ses_main)" \
-    "$(oc_exec_terminal ses_main succeeded)") || fail "unordered execution drive failed: $out"
-  [ -f "$state/$id.turn-ended" ] || fail "a terminal event no longer touches the notification marker"
-  out=$(classify opencode "$id" "$state")
-  [ "$out" = "idle opencode-plugin" ] || fail "a started event must not out-write its terminal event, got '$out'"
-
-  # The OpenCode 2 plugin has two entry points - the server hook and the
-  # setup() event.subscribe stream - which must feed one ordered queue and
-  # one session latch, or a burst split across them races exactly the same
-  # way. Started via the server hook, terminal via the subscription.
-  rm -f "$state/$id.turn-ended"
-  out=$(drive_oc_plugin_setup_entry "$plugin" \
-    "$(oc_exec_started ses_main)" \
-    "$(oc_exec_terminal ses_main succeeded)") || fail "cross-entry drive failed: $out"
+    "$(oc_exec_terminal ses_main succeeded)") || fail "execution burst drive failed: $out"
   [ -f "$state/$id.turn-ended" ] || fail "a subscription terminal event no longer touches the notification marker"
   out=$(classify opencode "$id" "$state")
-  [ "$out" = "idle opencode-plugin" ] || fail "the setup subscription and server hook must share one ordered queue, got '$out'"
-  pass "opencode 2.x plugin applies events in emission order across its server hook and setup subscription"
+  [ "$out" = "idle opencode-plugin" ] || fail "the V2 subscription must apply started before terminal, got '$out'"
+  pass "opencode 2.x plugin applies events in emission order through its setup subscription"
 }
 
 run_claude_hook() {  # <settings.json> <hook-event>

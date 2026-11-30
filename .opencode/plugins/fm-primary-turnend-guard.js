@@ -2,7 +2,10 @@ import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { encodeFirstmateOperationalInput } from "./lib/fm-operational-input.js";
-import { contextDirectory, createTurnEndLatch, promptSession, setupEventSubscription } from "./lib/fm-opencode2.js";
+import {
+  contextDirectory, createSessionScope, eventSessionID, executionEnded,
+  promptSession, setupEventSubscription, turnEndExemption, watchCoordinator,
+} from "./lib/fm-opencode2.js";
 
 const COORDINATOR_KEY = "__firstmateOpenCodeWatchArm";
 
@@ -53,12 +56,16 @@ async function letWatchArmRun(sessionID, client) {
   const coordinator = globalThis[COORDINATOR_KEY];
   if (!coordinator?.ensureArmed) return false;
   const status = await coordinator.ensureArmed(sessionID, client);
+  return watchHandled(status);
+}
+
+function watchHandled(status) {
   return status === "armed" || status === "wake" || status === "failed";
 }
 
 export const FmPrimaryTurnendGuard = async ({ client, directory, worktree }) => {
   const root = worktree ? resolvePath(worktree) : await resolveRoot(directory);
-  const latch = createTurnEndLatch();
+  const latch = turnEndExemption();
 
   return {
     event: async ({ event }) => {
@@ -98,21 +105,32 @@ export const FmPrimaryTurnendGuard = async ({ client, directory, worktree }) => 
 };
 
 function installTurnendGuard(ctx) {
-  const anchor = contextDirectory(ctx);
-  let rootPromise = null;
-  const getRoot = () => (rootPromise ??= resolveRoot(anchor));
-  const latch = createTurnEndLatch();
-  setupEventSubscription(ctx, async (event) => {
-    const sessionID = latch(event);
-    if (!sessionID) return;
+  const scope = createSessionScope(ctx, "turn-end guard");
+  if (!scope) return;
+  let rootPromise;
+  const exemption = turnEndExemption();
+  const handledEvents = new Set();
+  return setupEventSubscription(ctx, async (event, signal) => {
+    if (!executionEnded(event)) return;
+    const sessionID = eventSessionID(event);
+    if (!sessionID || await scope.classify(sessionID) !== "root" || signal.aborted) return;
 
-    if (latch.consume(sessionID)) return;
+    // Duplicate deliveries must leave the exemption for the recovery turn.
+    if (event.id) {
+      if (handledEvents.has(event.id)) return;
+      handledEvents.add(event.id);
+      if (handledEvents.size > 1024) handledEvents.delete(handledEvents.values().next().value);
+    }
+    if (exemption.consume(sessionID)) return;
 
-    if (await letWatchArmRun(sessionID, null)) return;
+    const ensureArmed = watchCoordinator(ctx.location);
+    if (ensureArmed && watchHandled(await ensureArmed(sessionID, signal))) return;
+    if (signal.aborted) return;
 
-    const root = await getRoot();
+    const root = await (rootPromise ??= resolveRoot(contextDirectory(ctx)));
+    if (signal.aborted || await scope.classify(sessionID) !== "root" || signal.aborted) return;
     const result = await runGuard(root);
-    if (result.code !== 2) return;
+    if (result.code !== 2 || signal.aborted) return;
 
     try {
       const text = await encodeFirstmateOperationalInput(
@@ -122,11 +140,11 @@ function installTurnendGuard(ctx) {
           "The watcher cycle is missing, failed, or unhealthy. Follow the harness recovery instruction below before ending the turn.\n\n" +
           result.stderr,
       );
+      if (signal.aborted || await scope.classify(sessionID) !== "root" || signal.aborted) return;
       await promptSession(ctx, null, sessionID, text);
-      latch.exempt(sessionID);
+      if (!signal.aborted) exemption.exempt(sessionID);
     } catch {
-      // Delivery failed: no follow-up was queued, so leave the session
-      // unexempted and let its next terminal event run the guard again.
+      // Delivery failed, so the next eligible turn still checks supervision.
     }
   });
 }
@@ -135,6 +153,6 @@ export default {
   id: "fm.primary.turnend-guard",
   server: FmPrimaryTurnendGuard,
   setup(ctx) {
-    installTurnendGuard(ctx);
+    return installTurnendGuard(ctx);
   },
 };

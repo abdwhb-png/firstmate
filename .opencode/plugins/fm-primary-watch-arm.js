@@ -2,7 +2,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { encodeFirstmateOperationalInput } from "./lib/fm-operational-input.js";
-import { contextDirectory, createTurnEndLatch, promptSession, setupEventSubscription } from "./lib/fm-opencode2.js";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  contextDirectory, createSessionScope, eventSessionID, eventType, executionEnded,
+  promptSession, registerWatchCoordinator, setupEventSubscription,
+} from "./lib/fm-opencode2.js";
 
 // Supervision host: a home opted in with config/supervision-host
 // (docs/configuration.md "Supervision host" owns the gate, which
@@ -29,39 +33,10 @@ const REARM_RETRY_BASE_MS = positiveInteger("FM_WATCH_REARM_RETRY_BASE_MS", 250)
 const REARM_RETRY_MAX_MS = positiveInteger("FM_WATCH_REARM_RETRY_MAX_MS", 4000);
 const REARM_RETRY_LIMIT = positiveInteger("FM_WATCH_REARM_RETRY_LIMIT", 5);
 
-let child = null;
-let armStatus = "idle";
-let retryTimer = null;
-let retryFailures = 0;
-let launchInFlight = null;
-let restorationInFlight = null;
-let armClose = new WeakMap();
-let armReadiness = new WeakMap();
-let armRecovery = new WeakMap();
-let armHostMode = new WeakMap();
-
 function positiveInteger(name, fallback) {
   const value = Number(process.env[name]);
   if (!Number.isFinite(value) || value <= 0) return fallback;
   return Math.floor(value);
-}
-
-function setArmStatus(status) {
-  armStatus = status;
-}
-
-function waitForArmReady(armChild) {
-  const readiness = armReadiness.get(armChild);
-  if (!readiness) return Promise.resolve("failed");
-  const timeout = armHostMode.get(armChild) ? HOST_READY_TIMEOUT_MS : ARM_READY_TIMEOUT_MS;
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve("timeout"), timeout);
-    timer.unref();
-    void readiness.then((status) => {
-      clearTimeout(timer);
-      resolve(status);
-    });
-  });
 }
 
 function runProcess(command, args, options = {}) {
@@ -99,11 +74,11 @@ function resolvePath(anchor) {
   }
 }
 
-function effectivePaths(root) {
-  const fmRoot = process.env.FM_ROOT_OVERRIDE || root;
-  const fmHome = process.env.FM_HOME || process.env.FM_ROOT_OVERRIDE || fmRoot;
-  const state = process.env.FM_STATE_OVERRIDE || `${fmHome}/state`;
-  const config = process.env.FM_CONFIG_OVERRIDE || `${fmHome}/config`;
+function effectivePaths(root, env = process.env) {
+  const fmRoot = env.FM_ROOT_OVERRIDE || root;
+  const fmHome = env.FM_HOME || env.FM_ROOT_OVERRIDE || fmRoot;
+  const state = env.FM_STATE_OVERRIDE || `${fmHome}/state`;
+  const config = env.FM_CONFIG_OVERRIDE || `${fmHome}/config`;
   return { root: fmRoot, home: fmHome, state, config };
 }
 
@@ -245,29 +220,20 @@ function classifyArmClose(paths, hostMode, stdout, stderr, code, signal) {
 function observeArmOutput(hostMode, stdout, stderr, settleReadiness) {
   const combined = `${stdout}\n${stderr}`;
   if (combined.split(/\r?\n/).some((line) => WAKE_LINE.test(line) || (hostMode && HOST_LINE.test(line)))) {
-    setArmStatus("wake");
     settleReadiness("wake");
     return;
   }
   if (combined.split(/\r?\n/).some((line) => /^watcher: (?:started|attached)\b/.test(line))) {
-    setArmStatus("armed");
     settleReadiness("armed");
     return;
   }
   if (combined.split(/\r?\n/).some((line) => /^watcher: healthy\b/.test(line))) {
-    setArmStatus("external");
     settleReadiness("external");
     return;
   }
   if (combined.split(/\r?\n/).some((line) => /^watcher: FAILED/.test(line))) {
-    setArmStatus("failed");
     settleReadiness("failed");
   }
-}
-
-async function sendPrompt(paths, client, sessionID, text) {
-  const encoded = await encodeFirstmateOperationalInput(paths.root, "watcher", text);
-  await promptSession(client?.__ctx, client?.session ? client : null, sessionID, encoded);
 }
 
 function confirmHandlingDelivery(paths, recovery) {
@@ -295,65 +261,36 @@ function confirmHandlingDelivery(paths, recovery) {
   }
 }
 
-function confirmHandlingDeliveryWithRetry(paths, recovery) {
-  const snapshot = () => armRecovery.get(child) ?? recovery;
-  const first = confirmHandlingDelivery(paths, snapshot());
-  if (first.ok) return first;
-  return confirmHandlingDelivery(paths, snapshot());
-}
-
-async function deliverActionableWake(paths, client, sessionID, message, recovery) {
-  if (recovery) {
-    const confirmed = confirmHandlingDeliveryWithRetry(paths, recovery);
-    if (!confirmed.ok) {
-      if (recovery.watcherPid) {
-        try {
-          process.kill(Number(recovery.watcherPid), 0);
-        } catch {
-          await retireArm(child);
-        }
-      }
-      await sendPrompt(paths, client, sessionID, wakePrompt(`${message}\n\n${confirmed.detail}`));
-      return;
-    }
-  }
-  await sendPrompt(paths, client, sessionID, wakePrompt(message));
+async function confirmHandlingDeliveryWithRetry(paths, arm, recovery) {
+  const first = confirmHandlingDelivery(paths, arm?.recovery ?? recovery);
+  return first.ok ? first : confirmHandlingDelivery(paths, arm?.recovery ?? recovery);
 }
 
 function wakePrompt(reason) {
   return `WATCHER FIRED - drain queued wakes with bin/fm-wake-drain.sh and handle the reported wake. Watcher continuity is plugin-owned.\n\n${reason}`;
 }
 
-function surfaceFailure(paths, client, sessionID, reason) {
-  void sendPrompt(paths, client, sessionID, wakePrompt(reason)).catch(() => {
-    // OpenCode owns delivery errors; continuity restoration never waits on prompting.
-  });
-}
-
 function retryDelay(attempt) {
   return Math.min(REARM_RETRY_MAX_MS, REARM_RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1));
 }
 
-function waitForRetry(attempt) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, retryDelay(attempt));
-    timer.unref();
-  });
+function waitForRetry(chain, attempt) {
+  return delay(retryDelay(attempt), true, { ref: false, signal: chain.abort.signal }).catch(() => false);
 }
 
-async function retireArm(armChild) {
-  if (!armChild) return true;
-  armChild.kill("SIGTERM");
-  const closed = armClose.get(armChild);
-  if (!closed) return false;
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(false), ARM_RETIRE_TIMEOUT_MS);
-    timer.unref();
-    void closed.then(() => {
-      clearTimeout(timer);
-      resolve(true);
-    });
-  });
+async function retireArm(arm) {
+  if (!arm) return true;
+  arm.child.kill("SIGTERM");
+  return within(arm.closed.then(() => true), ARM_RETIRE_TIMEOUT_MS, false);
+}
+
+async function within(promise, ms, fallback) {
+  const timeout = new AbortController();
+  try {
+    return await Promise.race([promise, delay(ms, fallback, { ref: false, signal: timeout.signal })]);
+  } finally {
+    timeout.abort();
+  }
 }
 
 function restorationFailure(status) {
@@ -363,54 +300,9 @@ function restorationFailure(status) {
   return `watcher: FAILED - OpenCode could not verify a ready successor watcher (${status || "idle"})`;
 }
 
-async function restoreAfterActionableClose(paths, sessionID, client, predecessorArmPid) {
-  let failure = "";
-  for (let attempt = 0; attempt <= REARM_RETRY_LIMIT; attempt += 1) {
-    const { status, armChild } = await ensureArm(paths, sessionID, client, predecessorArmPid, true);
-    if (status === "armed") return { failure: "", recovery: armRecovery.get(armChild) };
-    // An actionable line belongs to this arm's close handler.
-    // Do not retire it before that handler can start the successor cycle.
-    if (status === "wake") return { failure: "", recovery: armRecovery.get(armChild) };
-    failure = restorationFailure(status);
-    if (!(await retireArm(armChild))) {
-      setArmStatus("failed");
-      return { failure: `${failure}\nwatcher: FAILED - OpenCode could not restore watcher continuity because the unready successor arm did not exit within ${ARM_RETIRE_TIMEOUT_MS}ms` };
-    }
-    if (status === "read-only" || status === "not-primary" || status === "skipped") break;
-    if (attempt === REARM_RETRY_LIMIT) break;
-    await waitForRetry(attempt + 1);
-  }
-  setArmStatus("failed");
-  return { failure: `${failure}\nwatcher: FAILED - OpenCode could not restore watcher continuity after ${REARM_RETRY_LIMIT} retries` };
-}
-
-async function scheduleRetry(paths, sessionID, client, reason, predecessorArmPid) {
-  if (child || retryTimer) return;
-  if (!(await sessionOwnsLock(paths))) {
-    setArmStatus("failed");
-    surfaceFailure(paths, client, sessionID, `watcher: FAILED - OpenCode cannot restore continuity because this session no longer owns the lock\n${reason}`);
-    return;
-  }
-  retryFailures += 1;
-  if (retryFailures > REARM_RETRY_LIMIT) {
-    setArmStatus("failed");
-    surfaceFailure(paths, client, sessionID, `watcher: FAILED - OpenCode could not restore watcher continuity after ${REARM_RETRY_LIMIT} retries\n${reason}`);
-    return;
-  }
-  setArmStatus("retrying");
-  const timer = setTimeout(() => {
-    if (retryTimer === timer) retryTimer = null;
-    void ensureArm(paths, sessionID, client, predecessorArmPid).then((status) => {
-      if (["armed", "starting", "wake"].includes(status)) return;
-      surfaceFailure(paths, client, sessionID, `watcher: FAILED - OpenCode could not launch a continuity retry (${status})`);
-    });
-  }, retryDelay(retryFailures));
-  timer.unref();
-  retryTimer = timer;
-}
-
-function spawnArm(paths, sessionID, client, predecessorArmPid = "") {
-  setArmStatus("starting");
+// Launch and close are deliberately separate: a readiness or retirement
+// timeout says nothing about whether the arm still occupies the home.
+function spawnArm(paths, predecessorArmPid, onClose) {
   const hostMode = hostModeEnabled(paths);
   const env = {
     ...process.env,
@@ -426,142 +318,255 @@ function spawnArm(paths, sessionID, client, predecessorArmPid = "") {
     env,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  armHostMode.set(armChild, hostMode);
-  child = armChild;
   let stdout = "";
   let stderr = "";
-  let settled = false;
-  let resolveClosed = null;
-  let readinessSettled = false;
-  let resolveReadiness = null;
-  const readiness = new Promise((resolve) => {
-    resolveReadiness = resolve;
-  });
-  armReadiness.set(armChild, readiness);
-  const settleReadiness = (status) => {
-    if (readinessSettled) return;
-    readinessSettled = true;
-    resolveReadiness(status);
+  let resolveClosed;
+  let settleReadiness;
+  const readiness = new Promise((resolve) => { settleReadiness = resolve; });
+  const arm = {
+    child: armChild,
+    closed: new Promise((resolve) => { resolveClosed = resolve; }),
+    ready: () => within(readiness, hostMode ? HOST_READY_TIMEOUT_MS : ARM_READY_TIMEOUT_MS, "timeout"),
+    recovery: undefined,
   };
-  const closed = new Promise((resolveClosedChild) => {
-    resolveClosed = resolveClosedChild;
-  });
-  armClose.set(armChild, closed);
-  const releaseChild = () => {
-    if (child === armChild) child = null;
-  };
-  const observeRecovery = () => {
+  const observeOutput = () => {
     const recovery = `${stdout}\n${stderr}`.match(/^watcher: started pid=([0-9]+).* recovery-generation=([A-Za-z0-9._-]+)$/m);
-    if (recovery) armRecovery.set(armChild, { watcherPid: recovery[1], generation: recovery[2] });
+    if (recovery) arm.recovery = { watcherPid: recovery[1], generation: recovery[2] };
+    observeArmOutput(hostMode, stdout, stderr, settleReadiness);
   };
   armChild.stdout.on("data", (chunk) => {
     stdout += chunk.toString();
-    observeRecovery();
-    observeArmOutput(hostMode, stdout, stderr, settleReadiness);
+    observeOutput();
   });
   armChild.stderr.on("data", (chunk) => {
     stderr += chunk.toString();
-    observeRecovery();
-    observeArmOutput(hostMode, stdout, stderr, settleReadiness);
-  });
-  armChild.on("close", (code, signal) => {
-    if (settled) return;
-    settled = true;
-    resolveClosed();
-    releaseChild();
-    const classification = classifyArmClose(paths, hostMode, stdout, stderr, code, signal);
-    settleReadiness(classification.kind === "actionable" ? "wake" : "failed");
-    const predecessor = String(armChild.pid ?? "");
-    if (classification.kind === "actionable") {
-      if (restorationInFlight) return;
-      retryFailures = 0;
-      setArmStatus("wake");
-      const restoration = restoreAfterActionableClose(paths, sessionID, client, predecessor);
-      restorationInFlight = restoration;
-      void restoration.then(async (result) => {
-        try {
-          const message = result.failure ? `${classification.message}\n\n${result.failure}` : classification.message;
-          await deliverActionableWake(paths, client, sessionID, message, result.recovery);
-        } finally {
-          if (restorationInFlight === restoration) restorationInFlight = null;
-        }
-      }).catch((error) => {
-        if (restorationInFlight === restoration) restorationInFlight = null;
-        surfaceFailure(
-          paths,
-          client,
-          sessionID,
-          `watcher: FAILED - OpenCode could not deliver an actionable wake\n${String(error?.message ?? error)}`,
-        );
-      });
-      return;
-    }
-    if (restorationInFlight) {
-      setArmStatus("failed");
-      return;
-    }
-    void scheduleRetry(paths, sessionID, client, classification.message, predecessor);
+    observeOutput();
   });
   armChild.on("error", (error) => {
-    if (settled) return;
-    settled = true;
+    stderr += `\nwatcher: FAILED - OpenCode arm child error: ${error.message}\n`;
+  });
+  armChild.on("close", (code, signal) => {
     resolveClosed();
-    releaseChild();
-    settleReadiness("failed");
-    if (restorationInFlight) {
-      setArmStatus("failed");
+    onClose(arm, () => {
+      const result = classifyArmClose(paths, hostMode, stdout, stderr, code, signal);
+      settleReadiness(result.kind === "actionable" ? "wake" : "failed");
+      return result;
+    });
+    settleReadiness("retiring");
+  });
+  return arm;
+}
+
+// A home has one chain. The subscription that launched it fixes the target
+// for every successor, retry and wake. Other locations can observe readiness.
+function homeController() {
+  let current;
+  const active = (chain) => current === chain && !chain.abort.signal.aborted && !chain.registration.disposed;
+  const release = (chain) => {
+    if (current === chain && !chain.arm && (chain.abort.signal.aborted || (!chain.launch && !chain.recovering))) {
+      current = undefined;
+    }
+  };
+  const cancel = (chain) => {
+    if (current !== chain || chain.abort.signal.aborted) return;
+    chain.abort.abort();
+    chain.arm?.child.kill("SIGTERM");
+    release(chain);
+  };
+
+  async function ownership(chain) {
+    if (!active(chain)) return "retiring";
+    const result = chain.registration.scope ? await chain.registration.scope.classify(chain.sessionID) : "root";
+    if (result === "foreign" || result === "child") cancel(chain);
+    return active(chain) ? result : "retiring";
+  }
+
+  async function dispatch(chain, message, recovery) {
+    const { paths, sessionID, registration: { ctx, client } } = chain;
+    let text = await encodeFirstmateOperationalInput(paths.root, "watcher", wakePrompt(message));
+    const status = await ownership(chain);
+    if (status !== "root" || !active(chain)) return status;
+    if (recovery) {
+      const confirmed = confirmHandlingDeliveryWithRetry(paths, chain.arm, recovery);
+      if (!confirmed.ok) {
+        try {
+          process.kill(Number(recovery.watcherPid), 0);
+        } catch {
+          await retireArm(chain.arm);
+        }
+        text = await encodeFirstmateOperationalInput(paths.root, "watcher", wakePrompt(`${message}\n\n${confirmed.detail}`));
+        const latest = await ownership(chain);
+        if (latest !== "root" || !active(chain)) return latest;
+      }
+    }
+    await promptSession(ctx, client, sessionID, text);
+    return "delivered";
+  }
+
+  async function surfaceFailure(chain, reason) {
+    try {
+      await dispatch(chain, reason);
+    } catch {
+      // The host owns prompt transport errors.
+    }
+  }
+
+  async function launch(chain, predecessor, requestSignal) {
+    const { paths } = chain;
+    if (!active(chain) || requestSignal?.aborted) return { status: "retiring" };
+    if (!await isPrimaryRoot(paths.root, paths.home)) return { status: "not-primary" };
+    if (!await sessionOwnsLock(paths)) return { status: "read-only" };
+    if (!active(chain) || requestSignal?.aborted) return { status: "retiring" };
+    const owner = await ownership(chain);
+    if (owner !== "root") return { status: owner };
+    if (!active(chain) || requestSignal?.aborted) return { status: "retiring" };
+    if (chain.arm) {
+      const arm = chain.arm;
+      return { status: await arm.ready(), arm };
+    }
+    if (!shouldArm(paths)) return { status: "not-needed" };
+
+    const arm = spawnArm(paths, predecessor, (closed, classify) => {
+      if (chain.arm === closed) chain.arm = undefined;
+      if (!active(chain)) {
+        release(chain);
+        return;
+      }
+      const result = classify();
+      const pid = String(closed.child.pid ?? "");
+      if (chain.recovering) {
+        chain.closedDuringRecovery = { arm: closed, result, pid };
+      } else {
+        recover(chain, result, pid);
+      }
+    });
+    chain.arm = arm;
+    return { status: await arm.ready(), arm };
+  }
+
+  async function restoreAfterWake(chain, result, predecessor) {
+    let restoration;
+    for (let attempt = 0; attempt <= REARM_RETRY_LIMIT; attempt += 1) {
+      if (attempt && !await waitForRetry(chain, attempt)) return;
+      if (!active(chain)) return;
+      if (!restoration) {
+        const { status, arm } = await launch(chain, predecessor);
+        if (status === "retiring") return;
+        if (status === "unknown") continue;
+        if (status === "armed" || status === "wake") {
+          restoration = { message: result.message, arm };
+        } else {
+          let failure = restorationFailure(status);
+          const retired = await retireArm(arm);
+          const closed = chain.closedDuringRecovery;
+          if (retired && closed && closed.arm === arm && closed.result.kind !== "actionable") {
+            chain.closedDuringRecovery = undefined;
+          }
+          if (!retired) {
+            failure += `\nwatcher: FAILED - OpenCode could not restore watcher continuity because the unready successor arm did not exit within ${ARM_RETIRE_TIMEOUT_MS}ms`;
+          } else if (!["read-only", "not-primary"].includes(status) && attempt < REARM_RETRY_LIMIT) {
+            continue;
+          } else {
+            failure += `\nwatcher: FAILED - OpenCode could not restore watcher continuity after ${REARM_RETRY_LIMIT} retries`;
+          }
+          restoration = { message: `${result.message}\n\n${failure}` };
+        }
+      }
+      if (await dispatch(chain, restoration.message, restoration.arm?.recovery) !== "unknown") return;
+    }
+    if (active(chain)) {
+      console.warn(`Firstmate watcher: OpenCode session ownership unresolved after ${REARM_RETRY_LIMIT} retries; the wake remains pending`);
+    }
+  }
+
+  async function retryAfterFailure(chain, result, predecessor) {
+    if (!await sessionOwnsLock(chain.paths)) {
+      await surfaceFailure(chain, `${restorationFailure("read-only")}\n${result.message}`);
       return;
     }
-    void scheduleRetry(
-      paths,
-      sessionID,
-      client,
-      `watcher: FAILED - OpenCode arm child failed: ${error.message}`,
-      String(armChild.pid ?? ""),
-    );
-  });
-  return armChild;
-}
-
-async function beginArm(paths, sessionID, client, predecessorArmPid) {
-  if (!sessionID) return { status: "skipped", armChild: null };
-  if (!(await isPrimaryRoot(paths.root, paths.home))) return { status: "not-primary", armChild: null };
-  if (!(await sessionOwnsLock(paths))) return { status: "read-only", armChild: null };
-  if (child) return { status: "existing", armChild: child };
-  if (retryTimer) return { status: "retrying", armChild: null };
-  if (!shouldArm(paths)) return { status: "not-needed", armChild: null };
-  return { status: "spawned", armChild: spawnArm(paths, sessionID, client, predecessorArmPid) };
-}
-
-function armAttempt(status, armChild, includeArmChild) {
-  return includeArmChild ? { status, armChild } : status;
-}
-
-async function ensureArm(paths, sessionID, client, predecessorArmPid = "", includeArmChild = false) {
-  let launchResult = null;
-  if (!launchInFlight) {
-    const launch = beginArm(paths, sessionID, client, predecessorArmPid);
-    launchInFlight = launch;
-    try {
-      launchResult = await launch;
-    } finally {
-      if (launchInFlight === launch) launchInFlight = null;
+    // Each non-actionable close, including a retry's close, spends one attempt.
+    while (++chain.failures <= REARM_RETRY_LIMIT) {
+      if (!await waitForRetry(chain, chain.failures)) return;
+      const { status } = await launch(chain, predecessor);
+      if (status === "unknown") continue;
+      if (["armed", "wake", "retiring"].includes(status) || chain.closedDuringRecovery) return;
+      await surfaceFailure(chain, `watcher: FAILED - OpenCode could not launch a continuity retry (${status})`);
+      return;
     }
-  } else {
-    launchResult = await launchInFlight;
+    await surfaceFailure(chain, `watcher: FAILED - OpenCode could not restore watcher continuity after ${REARM_RETRY_LIMIT} retries\n${result.message}`);
   }
-  const armChild = launchResult.armChild;
-  if (!armChild) {
-    return armAttempt(launchResult.status, null, includeArmChild);
+
+  function recover(chain, result, predecessor) {
+    chain.recovering = true;
+    if (result.kind === "actionable") chain.failures = 0;
+    const recovery = result.kind === "actionable"
+      ? restoreAfterWake(chain, result, predecessor)
+      : retryAfterFailure(chain, result, predecessor);
+    void recovery.catch((error) => surfaceFailure(chain,
+      `watcher: FAILED - OpenCode could not restore continuity\n${String(error?.message ?? error)}`)).finally(() => {
+      chain.recovering = false;
+      // A ready successor can fire while the previous wake is still in
+      // delivery. Preserve that close for its own continuity cycle.
+      const pending = chain.closedDuringRecovery;
+      chain.closedDuringRecovery = undefined;
+      if (active(chain) && pending) {
+        recover(chain, pending.result, pending.pid);
+      } else {
+        release(chain);
+      }
+    });
   }
-  return armAttempt(await waitForArmReady(armChild), armChild, includeArmChild);
+
+  return {
+    async ensureArmed(paths, sessionID, registration, requestSignal) {
+      if (registration.disposed || requestSignal?.aborted) return "retiring";
+      const existing = current;
+      if (existing) {
+        if (!active(existing)) return "retiring";
+        if (existing.registration !== registration || existing.sessionID !== sessionID) {
+          if (await ownership(existing) === "retiring" && current) return "retiring";
+        }
+        if (current) {
+          if (current.arm) return current.arm.ready();
+          return current.launch ?? "retrying";
+        }
+      }
+      if (registration.disposed || requestSignal?.aborted) return "retiring";
+      const chain = { paths, sessionID, registration, abort: new AbortController(), failures: 0 };
+      current = chain;
+      chain.launch = launch(chain, "", requestSignal).then(({ status }) => status);
+      try {
+        return await chain.launch;
+      } finally {
+        chain.launch = undefined;
+        release(chain);
+      }
+    },
+    async sessionMoved(registration, sessionID) {
+      const chain = current;
+      if (chain?.registration === registration && chain.sessionID === sessionID) await ownership(chain);
+    },
+    dispose(registration) {
+      if (current?.registration === registration) cancel(current);
+    },
+  };
+}
+
+const homesKey = Symbol.for("firstmate.opencode.watch-homes");
+const homes = (globalThis[homesKey] ??= new Map());
+function controllerFor(paths) {
+  const home = resolvePath(paths.home || paths.root);
+  if (!homes.has(home)) homes.set(home, homeController());
+  return homes.get(home);
 }
 
 export const FmPrimaryWatchArm = async ({ client, directory, worktree }) => {
   const root = worktree ? resolvePath(worktree) : await resolveRoot(directory);
   const paths = effectivePaths(root);
+  const controller = controllerFor(paths);
+  const registration = { client };
   globalThis[COORDINATOR_KEY] = {
-    ensureArmed: (sessionID, activeClient) => ensureArm(paths, sessionID, activeClient ?? client),
+    ensureArmed: (sessionID, activeClient) => controller.ensureArmed(paths, sessionID, { client: activeClient ?? client }),
   };
 
   return {
@@ -569,32 +574,44 @@ export const FmPrimaryWatchArm = async ({ client, directory, worktree }) => {
       if (event.type !== "session.idle") return;
       const sessionID = event.properties?.sessionID;
       if (!sessionID) return;
-      void ensureArm(paths, sessionID, client);
+      void controller.ensureArmed(paths, sessionID, registration);
     },
   };
 };
 
 function installWatchArm(ctx) {
-  const anchor = contextDirectory(ctx);
-  const transport = { __ctx: ctx };
-  let pathsPromise = null;
-  const getPaths = () => (pathsPromise ??= resolveRoot(anchor).then(effectivePaths));
-  globalThis[COORDINATOR_KEY] = {
-    ensureArmed: async (sessionID, activeClient) => ensureArm(await getPaths(), sessionID, activeClient ?? transport),
+  const scope = createSessionScope(ctx, "watcher");
+  if (!scope) return;
+  const registration = { ctx, scope, disposed: false };
+  const env = { ...process.env };
+  let pathsPromise;
+  const getPaths = () => (pathsPromise ??= resolveRoot(contextDirectory(ctx)).then((root) => effectivePaths(root, env)));
+  const ensureArmed = async (sessionID, signal) => {
+    const paths = await getPaths();
+    if (registration.disposed || signal?.aborted) return "retiring";
+    return controllerFor(paths).ensureArmed(paths, sessionID, registration, signal);
   };
-
-  const latch = createTurnEndLatch();
-  setupEventSubscription(ctx, async (event) => {
-    const sessionID = latch(event);
+  const unregister = registerWatchCoordinator(ctx.location, ensureArmed);
+  return setupEventSubscription(ctx, async (event, signal) => {
+    const sessionID = eventSessionID(event);
     if (!sessionID) return;
-    void ensureArm(await getPaths(), sessionID, transport);
+    if (eventType(event) === "session.moved") {
+      if (!pathsPromise) return;
+      const paths = await pathsPromise;
+      if (!signal.aborted) await controllerFor(paths).sessionMoved(registration, sessionID);
+      return;
+    }
+    if (!executionEnded(event) || await scope.classify(sessionID) !== "root" || signal.aborted) return;
+    await ensureArmed(sessionID, signal);
+  }, () => {
+    registration.disposed = true;
+    unregister();
+    if (pathsPromise) void pathsPromise.then((paths) => controllerFor(paths).dispose(registration));
   });
 }
 
 export default {
   id: "fm.primary.watch-arm",
   server: FmPrimaryWatchArm,
-  setup(ctx) {
-    installWatchArm(ctx);
-  },
+  setup: installWatchArm,
 };
