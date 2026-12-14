@@ -752,7 +752,8 @@ fm_agy_sandbox_session_pid() {  # <pid>
 # OpenCode 2's shared background service ends the walk: nothing at or above it
 # is this session, so a walk that reaches it before any harness finds none, and
 # sets FM_HARNESS_ANCESTRY_SHARED_SERVICE=1 for a refusal that names the cause.
-FM_HARNESS_ANCESTRY_SHARED_SERVICE=0  # shellcheck disable=SC2034 # Output global, read by refusal callers and tests.
+# shellcheck disable=SC2034 # Output global, read by refusal callers and tests.
+FM_HARNESS_ANCESTRY_SHARED_SERVICE=0
 fm_harness_ancestry_pids() {
   local pid=$$ extending=0 printed=0
   FM_HARNESS_ANCESTRY_SHARED_SERVICE=0
