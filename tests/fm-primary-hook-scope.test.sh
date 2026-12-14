@@ -139,8 +139,9 @@ if (process.env.MODE === "worker" && (!hooks || Object.keys(hooks).length !== 0)
 }
 let registrations = 0;
 mod.default.setup({
-  location: { project: { directory: process.env.WORKTREE } },
+  location: { directory: process.env.WORKTREE, project: { directory: process.env.WORKTREE } },
   event: { subscribe: async () => { registrations += 1; return []; } },
+  session: { get: async () => ({ location: { directory: process.env.WORKTREE } }), prompt: async () => {} },
   tool: { hook: () => { registrations += 1; } },
 });
 if (registrations !== 0) {
@@ -165,8 +166,9 @@ if (!hooks || Object.keys(hooks).length === 0) {
 }
 let registrations = 0;
 mod.default.setup({
-  location: { project: { directory: process.env.WORKTREE } },
+  location: { directory: process.env.WORKTREE, project: { directory: process.env.WORKTREE } },
   event: { subscribe: async () => { registrations += 1; return []; } },
+  session: { get: async () => ({ location: { directory: process.env.WORKTREE } }), prompt: async () => {} },
   tool: { hook: () => { registrations += 1; } },
 });
 if (registrations === 0) {
