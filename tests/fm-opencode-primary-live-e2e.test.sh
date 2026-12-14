@@ -7,7 +7,11 @@
 # `opencode serve` and a loopback provider) against every OpenCode 2 executable
 # named in FM_OPENCODE_LIVE_BINS (space-separated paths), or the `opencode` on
 # PATH when that is unset. An OpenCode 1.x executable is reported and skipped,
-# because the fixture exercises only the OpenCode 2 plugin surface.
+# because the fixture exercises only the OpenCode 2 plugin surface. An OpenCode
+# 2.x older than the first release whose tool shells were verified to run under
+# the opencode-pty daemon (2.3.0) is likewise skipped by name: its shape
+# cannot prove the CASE_LOCK pty-parent chain, so it must not fail a run it
+# was never able to pass.
 # FM_OPENCODE_LIVE_E2E=1 selects the credentialed TUI half instead, against the
 # `opencode` on PATH, with the launch flags and session database queries of its
 # detected major.
@@ -16,10 +20,29 @@ set -u
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+opencode_version() {  # <executable>
+  "$1" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true
+}
+
 opencode_major() {  # <executable>
   local version
-  version=$("$1" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+  version=$(opencode_version "$1")
   printf '%s\n' "${version%%.*}"
+}
+
+version_is_below() {  # <version> <floor>
+  local -a parts_a parts_b
+  local i
+  local IFS=.
+  # shellcheck disable=SC2206 # Word splitting on . is the parse.
+  parts_a=($1)
+  # shellcheck disable=SC2206 # Word splitting on . is the parse.
+  parts_b=($2)
+  for i in 0 1 2; do
+    [ "${parts_a[i]:-0}" -lt "${parts_b[i]:-0}" ] && return 0
+    [ "${parts_a[i]:-0}" -gt "${parts_b[i]:-0}" ] && return 1
+  done
+  return 1
 }
 
 if [ "${FM_OPENCODE_LIVE_E2E:-0}" != 1 ]; then
@@ -31,6 +54,11 @@ if [ "${FM_OPENCODE_LIVE_E2E:-0}" != 1 ]; then
     major=$(opencode_major "$bin")
     if [ -z "$major" ] || [ "$major" -lt 2 ]; then
       printf 'skip: %s reports %s, not OpenCode 2\n' "$bin" "$("$bin" --version 2>/dev/null || printf unknown)"
+      continue
+    fi
+    bin_version=$(opencode_version "$bin")
+    if version_is_below "$bin_version" 2.3.0; then
+      printf 'skip: live: %s (%s) predates the verified opencode-pty parent chain (OpenCode 2.3.0); CASE_LOCK cannot prove the pty-parent chain on this binary\n' "$bin" "$bin_version"
       continue
     fi
     PATH="$(dirname "$bin"):$PATH" python3 "$fixture" || {

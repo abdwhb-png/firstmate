@@ -87,6 +87,7 @@ def run(lab):
     commands = {
         "CASE_CD": "cd ..; printf escaped > cd-escaped",
         "CASE_ARM": "bin/fm-watch-arm.sh --restart; printf bundled > arm-escaped",
+        "CASE_LOCK": "p=$PPID; : > shell-parent.txt; for i in 1 2 3 4; do [ -n \"$p\" ] && [ \"$p\" -gt 1 ] || break; ps -o pid=,ppid=,comm=,args= -p $p >> shell-parent.txt; p=$(ps -o ppid= -p $p | tr -d ' '); done; bin/fm-lock.sh > lock.out 2>&1",
     }
 
     class Provider(http.server.BaseHTTPRequestHandler):
@@ -300,10 +301,57 @@ def run(lab):
         api(f"/api/session/{sid}/prompt", {"text": "CASE_GUARD"})
         until(lambda: any("TURN WOULD END BLIND" in m.get("text", "") for m in context()), "native turn-end guard follow-up")
         print("ok - native terminal event admits a turn-end guard follow-up")
-        (fmhome / "state/.lock").write_text(str(process.pid) + "\n")
-        api(f"/api/session/{sid}/prompt", {"text": "CASE_WATCH_ARM"})
+        # The session lock comes from the real lock script in a native tool
+        # shell, whose parent is OpenCode's opencode-pty helper; the lock must
+        # name the server the plugins run in, or the watcher below never arms
+        # and the turn-end guard queues another blind follow-up.
+        session_lock = fmhome / "state/.lock"
+        api(f"/api/session/{sid}/prompt", {"text": "CASE_LOCK"})
+        until(lambda: (project / "lock.out").exists() and "lock acquired" in (project / "lock.out").read_text(), "session lock from a native tool shell")
+        ancestry = (project / "shell-parent.txt").read_text()
+        assert "opencode-pty" in ancestry, ("the native tool shell no longer runs under opencode-pty", ancestry)
+        holder = session_lock.read_text().split()[0]
+        chain = [line.split(None, 3) for line in ancestry.splitlines() if line.split()]
+        pty_line = next((fields for fields in chain if len(fields) > 2 and "opencode-pty" in fields[2]), None)
+        assert pty_line is not None and pty_line[1] == holder, (pty_line, holder, ancestry)
+        identity = subprocess.run(["ps", "-o", "comm=,args=", "-p", holder], capture_output=True, text=True).stdout
+        assert "opencode-pty" not in identity and " serve" in identity, (holder, identity, ancestry)
+        assert holder == str(process.pid), (holder, process.pid, identity, ancestry)
+        print("ok - the session lock taken from a native tool shell under opencode-pty names the server")
         lock = fmhome / "state/.watch.lock/pid"
         until(lock.exists, "watcher arming")
+
+        def terminal_counts():
+            counts = {}
+            if progress.exists():
+                for entry in progress.read_text().splitlines(keepends=True):
+                    if entry.endswith("\n"):
+                        plugin, kind, session = json.loads(entry)
+                        if kind == "session.execution.succeeded" and session == sid:
+                            counts[plugin] = counts.get(plugin, 0) + 1
+            return counts
+
+        # CASE_GUARD's own follow-up turn ends before CASE_LOCK runs and may
+        # queue a second blind message while its exemption latch is spent, so
+        # the no-blind baseline is taken only once the lock turn's terminal
+        # handlers have settled, and proven on a fresh turn after the lock.
+        previous = terminal_counts()
+        for _ in range(60):
+            time.sleep(0.5)
+            current = terminal_counts()
+            if current == previous:
+                break
+            previous = current
+        blind_before = sum("TURN WOULD END BLIND" in m.get("text", "") for m in context())
+        baseline = terminal_counts()
+        api(f"/api/session/{sid}/prompt", {"text": "Native plugin smoke test."})
+        until(lambda: all(terminal_counts().get(p, 0) >= baseline.get(p, 0) + 1
+                          for p in ("fm.primary.turnend-guard", "fm.primary.watch-arm")),
+              "post-lock turn terminal processed by guard and watch-arm")
+        assert lock.exists()
+        blind_after = sum("TURN WOULD END BLIND" in m.get("text", "") for m in context())
+        assert blind_after == blind_before, (blind_before, blind_after)
+        print("ok - watch-arm plugin armed on the tool-shell lock and queued no blind follow-up")
         first_watcher = lock.read_text().strip()
         (fmhome / "state/task.status").write_text("done: native fixture notification\n")
         until(lambda: any("WATCHER FIRED" in m.get("text", "") for m in context()), "native watcher notification")
