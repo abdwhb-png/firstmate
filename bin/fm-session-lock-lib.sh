@@ -90,6 +90,99 @@ fm_harness_path_name() {  # <path>
   return 1
 }
 
+# OpenCode 2 runs processes that carry OpenCode's name but are never a session
+# (verified on OpenCode 2.3.0; see upstream #8509):
+#   - The PTY helper every tool shell runs under, spawned detached by the
+#     server as `opencode-pty daemon ...`. Its install path has an `opencode`
+#     component, so the name and path rules in fm_harness_process_matches
+#     would otherwise elect it as the session. The walk climbs past it to the
+#     server that spawned it.
+#   - The shared background service: an opencode process whose first
+#     positional word after argv[0] is `serve` with `--service` in the option
+#     region that follows. It hosts every attached session and outlives each
+#     of them, so the walk stops there instead of climbing into another
+#     session. A session under it never owns the lock.
+# Both are identified by the lowercased basename of $1 or of the effective
+# argv[0] ($3 when non-empty, else the first word of $2, else $1) being
+# exactly the name, which keeps a spaced install path intact.
+fm_opencode_pty_helper() {  # <comm> <args> [argv0]
+  local comm=${1:-} args=${2:-} argv0=${3:-} comm_base argv0_base
+  if [ -z "$argv0" ]; then
+    argv0=${args%% *}
+    [ -n "$argv0" ] || argv0=$comm
+  fi
+  comm_base=$(printf '%s' "${comm##*/}" | tr '[:upper:]' '[:lower:]')
+  argv0_base=$(printf '%s' "${argv0##*/}" | tr '[:upper:]' '[:lower:]')
+  [ "$comm_base" = opencode-pty ] || [ "$argv0_base" = opencode-pty ]
+}
+
+fm_opencode_shared_service() {  # <comm> <args> [argv0]
+  local comm=${1:-} args=${2:-} argv0=${3:-} effective comm_base argv0_base
+  local cand accumulated word
+  local -a words=()
+  local i=0 stripped=-1 start=0 stage=0
+  if [ -n "$argv0" ]; then
+    effective=$argv0
+  else
+    effective=${args%% *}
+    [ -n "$effective" ] || effective=$comm
+  fi
+  comm_base=$(printf '%s' "${comm##*/}" | tr '[:upper:]' '[:lower:]')
+  argv0_base=$(printf '%s' "${effective##*/}" | tr '[:upper:]' '[:lower:]')
+  [ "$comm_base" = opencode ] || [ "$argv0_base" = opencode ] || return 1
+  read -r -a words <<< "$args" || true
+  # Drop the exact argv[0] prefix from the flattened args. An argv[0] that
+  # contains spaces appears as several words, so words are consumed while
+  # they compose a prefix of the candidate; structured argv[0] first, then
+  # comm, then the effective argv[0] derived above.
+  for cand in "$argv0" "$comm" "$effective"; do
+    [ -n "$cand" ] || continue
+    accumulated=''
+    i=0
+    stripped=-1
+    for word in ${words[@]+"${words[@]}"}; do
+      if [ -z "$accumulated" ]; then
+        accumulated=$word
+      else
+        accumulated="$accumulated $word"
+      fi
+      if [ "$accumulated" = "$cand" ]; then
+        stripped=$i
+        break
+      fi
+      case "$cand" in
+        "$accumulated"*) ;;
+        *) break ;;
+      esac
+      i=$((i + 1))
+    done
+    [ "$stripped" -ge 0 ] && break
+  done
+  [ "$stripped" -ge 0 ] && start=$((stripped + 1))
+  i=0
+  for word in ${words[@]+"${words[@]}"}; do
+    if [ "$i" -lt "$start" ]; then
+      i=$((i + 1))
+      continue
+    fi
+    i=$((i + 1))
+    if [ "$stage" -eq 0 ]; then
+      case "$word" in
+        -*) continue ;;
+      esac
+      [ "$word" = serve ] || return 1
+      stage=1
+    else
+      [ "$word" = --service ] && return 0
+      case "$word" in
+        -*) continue ;;
+        *) return 1 ;;
+      esac
+    fi
+  done
+  return 1
+}
+
 # Portable single-pid process introspection.
 #
 # procps/BSD `ps -o comm=/args=/ppid=` custom-format columns are the primary
@@ -131,6 +224,8 @@ fm_ps_ppid() {  # <pid> -> parent pid
 # Sets FM_HARNESS_IS_CLAUDE for the ancestry walk.
 #
 # An omp daemon worker never matches (fm_omp_daemon_worker), whatever its name.
+# OpenCode 2's PTY helper and shared background service never match either
+# (fm_opencode_pty_helper, fm_opencode_shared_service), before any evidence.
 #
 # Evidence, in order:
 #   1. the lowercased basename of the reported command name, against
@@ -152,6 +247,10 @@ FM_HARNESS_IS_CLAUDE=0
 fm_harness_process_matches() {  # <comm> <args> [argv0]
   local comm=$1 args=$2 real_argv0=${3:-} base argv0 name
   FM_HARNESS_IS_CLAUDE=0
+  if fm_opencode_pty_helper "$comm" "$args" "$real_argv0" \
+    || fm_opencode_shared_service "$comm" "$args" "$real_argv0"; then
+    return 1
+  fi
   fm_omp_daemon_worker "$args" && return 1
   base=$(basename -- "$comm" | tr '[:upper:]' '[:lower:]')
   if printf '%s' "$base" | grep -qE "$FM_HARNESS_RE"; then
@@ -649,8 +748,14 @@ fm_agy_sandbox_session_pid() {  # <pid>
 # claude), with no non-harness process between them. Which pid in that run is the
 # session cannot be read off the ancestry at all, so the whole contiguous run is
 # reported and the callers below decide what they need from it.
+#
+# OpenCode 2's shared background service ends the walk: nothing at or above it
+# is this session, so a walk that reaches it before any harness finds none, and
+# sets FM_HARNESS_ANCESTRY_SHARED_SERVICE=1 for a refusal that names the cause.
+FM_HARNESS_ANCESTRY_SHARED_SERVICE=0
 fm_harness_ancestry_pids() {
   local pid=$$ extending=0 printed=0
+  FM_HARNESS_ANCESTRY_SHARED_SERVICE=0
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
     fm_proc_info "$pid" || break
     # An omp daemon worker ends the walk with no verdict: everything above it
@@ -667,6 +772,9 @@ fm_harness_ancestry_pids() {
       printed=1
       extending=1
     elif [ "$extending" -eq 1 ]; then
+      break
+    elif fm_opencode_shared_service "$FM_PROC_COMM" "$FM_PROC_ARGS" "$FM_PROC_ARGV0"; then
+      FM_HARNESS_ANCESTRY_SHARED_SERVICE=1
       break
     fi
     pid=$FM_PROC_PPID
@@ -696,7 +804,25 @@ fm_harness_ancestry_under_omp_worker() {
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
     fm_proc_info "$pid" || return 1
     fm_omp_daemon_worker "$FM_PROC_ARGS" && return 0
-    fm_harness_process_matches "$FM_PROC_COMM" "$FM_PROC_ARGS" && return 1
+    fm_harness_process_matches "$FM_PROC_COMM" "$FM_PROC_ARGS" "$FM_PROC_ARGV0" && return 1
+    pid=$FM_PROC_PPID
+    case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+    [ "$pid" -ge 1 ] || return 1
+  done
+  return 1
+}
+
+# True when this process's ancestry reaches OpenCode's shared background
+# service before any harness, i.e. the command runs under a service that
+# hosts every attached session rather than a session of its own. Lets
+# bin/fm-lock.sh name that cause: the walk that failed there ran in a command
+# substitution, so FM_HARNESS_ANCESTRY_SHARED_SERVICE did not survive it.
+fm_harness_ancestry_under_shared_service() {
+  local pid=$$
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    fm_proc_info "$pid" || return 1
+    fm_opencode_shared_service "$FM_PROC_COMM" "$FM_PROC_ARGS" "$FM_PROC_ARGV0" && return 0
+    fm_harness_process_matches "$FM_PROC_COMM" "$FM_PROC_ARGS" "$FM_PROC_ARGV0" && return 1
     pid=$FM_PROC_PPID
     case "$pid" in '' | *[!0-9]*) return 1 ;; esac
     [ "$pid" -ge 1 ] || return 1
