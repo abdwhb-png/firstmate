@@ -41,6 +41,16 @@ NAMED_OMP="$FAKEBIN/omp"
 # makes every pid dead). The suite itself may run inside a Claude session whose
 # CLAUDE_CODE_SESSION_ID and CLAUDE_PID would leak into the expression, so both
 # are scrubbed and only FM_TEST_SESSION_ID and FM_TEST_CLAUDE_PID reach it.
+#
+# fm_proc_info is wrapped, not replaced: the wrapper delegates to the real
+# reader (renamed copy from declare -f) and then, only when
+# FM_TEST_PROC_ARGV0_FILE names a readable "<pid>\t<argv0>" line table, sets
+# FM_PROC_ARGV0 from the row for its pid. A fake pid has no real
+# /proc/<pid>/cmdline to read, and an install path containing spaces cannot be
+# recovered from the flattened args string, so the OpenCode 2 ancestry cases
+# supply the structured argv[0] this way; an empty argv[0] row pins the
+# comm-fallback behaviour. With the variable unset the wrapper is transparent
+# and every other case sees the reader exactly as before.
 lib_eval() {  # <fakebin> <expression>
   local fakebin=$1 expr=$2
   local -a session_env=()
@@ -51,6 +61,16 @@ lib_eval() {  # <fakebin> <expression>
     . \"\$0\"
     kill() { return \${FM_TEST_KILL_RC:-0}; }
     fm_pid_is_secondary_thread() { return 1; }
+    eval \"\$(declare -f fm_proc_info | sed '1s/^fm_proc_info/_fm_real_fm_proc_info/')\"
+    fm_proc_info() {
+      _fm_real_fm_proc_info \"\$1\" || return 1
+      if [ -n \"\${FM_TEST_PROC_ARGV0_FILE:-}\" ] && [ -r \"\$FM_TEST_PROC_ARGV0_FILE\" ]; then
+        local _fm_argv0_pid _fm_argv0_value
+        while IFS=\$'\t' read -r _fm_argv0_pid _fm_argv0_value; do
+          if [ \"\$_fm_argv0_pid\" = \"\$1\" ]; then FM_PROC_ARGV0=\$_fm_argv0_value; break; fi
+        done < \"\$FM_TEST_PROC_ARGV0_FILE\"
+      fi
+    }
     $expr
   " "$LIB"
 }
@@ -325,6 +345,230 @@ SH
   lib_eval "$fakebin" 'fm_harness_pid_alive 600' \
     || fail "a live competing version-named session was classified as a dead lock owner"
   pass "session-lock: a live version-named session holding the lock is not mistaken for a stale owner"
+}
+
+# OpenCode 2 (verified on 2.3.0; upstream #8509) runs every tool shell under
+# its PTY helper, spawned detached by the server that hosts the plugin:
+# tool shell -> opencode-pty daemon (830) -> opencode serve (840) ->
+# opencode --standalone (850). FM_TEST_OC2_SHAPE=pty-service parents the
+# helper on the shared background service (860) instead, whose own parent is
+# the TUI that started it (870). The helper's install path has an opencode
+# component, so only its own executable name tells it from the server.
+# FM_TEST_OC2_SHAPE=spaced-fallback reports the helper by a comm path with a
+# space in it and pins its structured argv[0] empty (see lib_eval), so only
+# the comm basename can refuse it. direct-serve puts the plain T3-form serve
+# (840) directly above the tool shell.
+OC2_PTY_PATH=/home/u/.cache/opencode/bin/opencode-pty/1.0/opencode-pty
+OC2_SPACED_PTY_PATH='/home/u/My Tools/opencode/bin/opencode-pty/1.0/opencode-pty'
+OC2_SPACED_OPENCODE='/opt/My Tools/opencode'
+
+write_opencode2_ps() {  # <fakebin>
+  cat > "$1/ps" <<'SH'
+#!/usr/bin/env bash
+set -u
+field= pid=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) field=$2; shift 2 ;;
+    -p) pid=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+shape=${FM_TEST_OC2_SHAPE:-pty-serve}
+tool_ppid=830
+[ "$shape" != direct-serve ] || tool_ppid=840
+case "$pid:$field" in
+  830:comm=)
+    if [ "$shape" = spaced-fallback ]; then
+      printf '%s\n' '/home/u/My Tools/opencode/bin/opencode-pty/1.0/opencode-pty'
+    else
+      printf '%s\n' opencode-pty
+    fi ;;
+  830:args=)
+    if [ "$shape" = spaced-fallback ]; then
+      printf '%s\n' '/home/u/My Tools/opencode/bin/opencode-pty/1.0/opencode-pty daemon --runtime-dir /home/u/pty --name fixture'
+    else
+      printf '%s\n' '/home/u/.cache/opencode/bin/opencode-pty/1.0/opencode-pty daemon --runtime-dir /home/u/.local/state/opencode/pty --name fixture'
+    fi ;;
+  830:ppid=) if [ "$shape" = pty-service ]; then printf '%s\n' 860; else printf '%s\n' 840; fi ;;
+  840:comm=|850:comm=|860:comm=|870:comm=) printf '%s\n' opencode ;;
+  840:args=)
+    if [ "$shape" = spaced-fallback ]; then
+      printf '%s\n' '/home/u/My Tools/opencode/bin/opencode serve --hostname 127.0.0.1 --port 33147'
+    else
+      printf '%s\n' 'opencode serve --hostname 127.0.0.1 --port 33147'
+    fi ;;
+  840:ppid=) printf '%s\n' 850 ;;
+  850:args=) printf '%s\n' 'opencode --standalone --auto' ;;
+  850:ppid=|870:ppid=) printf '%s\n' 1 ;;
+  860:args=) printf '%s\n' 'opencode serve --service --hostname 127.0.0.1 --port 4096' ;;
+  860:ppid=) printf '%s\n' 870 ;;
+  870:args=) printf '%s\n' 'opencode --standalone' ;;
+  1:comm=) printf '%s\n' systemd ;;
+  1:args=) printf '%s\n' /sbin/init ;;
+  1:ppid=) printf '%s\n' 0 ;;
+  *:comm=) printf '%s\n' bash ;;
+  *:args=) printf '%s\n' 'bash /repo/bin/fm-lock.sh' ;;
+  *:ppid=) printf '%s\n' "$tool_ppid" ;;
+esac
+SH
+  chmod +x "$1/ps"
+}
+
+write_opencode2_argv0s() {  # <file> <shape>
+  case "$2" in
+    pty-serve)
+      printf '830\t%s\n840\topencode\n850\topencode\n' "$OC2_PTY_PATH" > "$1" ;;
+    direct-serve)
+      printf '840\topencode\n850\topencode\n' > "$1" ;;
+    pty-service)
+      printf '830\t%s\n860\topencode\n870\topencode\n' "$OC2_PTY_PATH" > "$1" ;;
+    spaced-fallback)
+      printf '830\t\n840\t%s\n850\topencode\n' "$OC2_SPACED_OPENCODE" > "$1" ;;
+    *) fail "write_opencode2_argv0s: unknown shape '$2'" ;;
+  esac
+}
+
+test_opencode2_pty_helper_is_never_the_session() {
+  local dir fakebin argv0s got
+  dir="$TMP_ROOT/opencode2-pty"
+  fakebin=$(fm_fakebin "$dir")
+  mkdir -p "$dir/state"
+  write_opencode2_ps "$fakebin"
+  argv0s="$dir/argv0s"
+  write_opencode2_argv0s "$argv0s" pty-serve
+
+  # Matcher direct, structured argv[0] passed explicitly as the third
+  # argument: the helper is refused from its comm name, from its argv[0]
+  # alone, from a spaced install path in argv[0] or in comm, and under a
+  # case-variant typed name (a case-insensitive filesystem launch).
+  if lib_eval "$fakebin" "fm_harness_process_matches 'opencode-pty' 'pty-host daemon --name x' ''"; then
+    fail "a PTY helper identified only by its command name was accepted as a harness"
+  fi
+  if lib_eval "$fakebin" "fm_harness_process_matches 'pty-host' '$OC2_PTY_PATH daemon --name x' '$OC2_PTY_PATH'"; then
+    fail "a PTY helper identified only by its argv[0] was accepted as a harness"
+  fi
+  if lib_eval "$fakebin" "fm_harness_process_matches 'opencode' '$OC2_SPACED_PTY_PATH daemon --name x' '$OC2_SPACED_PTY_PATH'"; then
+    fail "a PTY helper under a spaced install path was accepted from its structured argv[0]"
+  fi
+  if lib_eval "$fakebin" "fm_harness_process_matches '$OC2_SPACED_PTY_PATH' '$OC2_SPACED_PTY_PATH daemon --name x' ''"; then
+    fail "a PTY helper reported as a spaced comm path was accepted as a harness"
+  fi
+  if lib_eval "$fakebin" "fm_harness_process_matches 'OpenCode-PTY' 'OpenCode-PTY daemon --name x' '/opt/bin/OpenCode-PTY'"; then
+    fail "a case-variant PTY helper name was accepted as a harness"
+  fi
+
+  # Non-vacuity: the helper's install path alone names opencode, so the path
+  # rule would elect it if either of its own name signals were ignored.
+  got=$(lib_eval "$fakebin" "fm_harness_path_name '$OC2_PTY_PATH'") || got=
+  [ "$got" = opencode ] \
+    || fail "the fixture helper path carries no opencode component (got '$got'), so the ancestry cases below prove nothing"
+
+  # Ancestry: the helper is transparent, so the anchor and ownership land on
+  # the serve pid above it, never on the helper.
+  got=$(FM_TEST_OC2_SHAPE=pty-serve FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" 'fm_session_lock_anchor_pid') \
+    || fail "pty-serve: no anchor resolved under the PTY helper"
+  [ "$got" = 840 ] \
+    || fail "pty-serve: the anchor is '$got', expected the serve pid 840 above the PTY helper 830"
+  got=$(FM_TEST_OC2_SHAPE=pty-serve FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" 'fm_harness_ancestry_pids') \
+    || fail "pty-serve: ancestry resolved nothing under the PTY helper"
+  printf '%s\n' "$got" | grep -qx 840 \
+    || fail "pty-serve: ancestry '$got' does not reach the serve pid 840 above the PTY helper"
+  if printf '%s\n' "$got" | grep -qx 830; then
+    fail "pty-serve: ancestry '$got' still elects the PTY helper 830"
+  fi
+  printf '840\n' > "$dir/state/.lock"
+  FM_TEST_OC2_SHAPE=pty-serve FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" "fm_session_lock_owned_by_self '$dir/state'" \
+    || fail "pty-serve: a lock anchored on the serve above the PTY helper was not owned by this session"
+
+  # A lock recorded on the helper pid is not a live session's: it neither
+  # reads as a harness, blocks reclaim, nor stands as a foreign owner.
+  if FM_TEST_OC2_SHAPE=pty-serve FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" 'fm_harness_pid_alive 830'; then
+    fail "pty-serve: the live PTY helper still reads as a harness session"
+  fi
+  if FM_TEST_OC2_SHAPE=pty-serve FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" 'fm_session_lock_pid_blocks_reclaim 830'; then
+    fail "pty-serve: a lock held by the PTY helper still blocks reclaim"
+  fi
+  printf '830\n' > "$dir/state/.lock"
+  if FM_TEST_OC2_SHAPE=pty-serve FM_TEST_PROC_ARGV0_FILE="$argv0s" foreign_owner "$fakebin" "$dir/state" >/dev/null; then
+    fail "pty-serve: a lock held by the PTY helper reads as another live session's"
+  fi
+
+  # argv[0] empty, comm a spaced path: the comm basename alone must still
+  # refuse the helper and let the walk anchor on the serve above it.
+  write_opencode2_argv0s "$argv0s" spaced-fallback
+  got=$(FM_TEST_OC2_SHAPE=spaced-fallback FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" 'fm_session_lock_anchor_pid') \
+    || fail "spaced-fallback: no anchor resolved above the PTY helper"
+  [ "$got" = 840 ] \
+    || fail "spaced-fallback: the anchor is '$got', expected the serve pid 840 (an empty argv[0] must fall back to the comm basename)"
+  pass "session-lock: OpenCode 2's PTY helper is never the session, so the lock anchors on the server the plugin runs in"
+}
+
+test_opencode2_shared_service_is_never_a_session() {
+  local dir fakebin argv0s got pid
+  dir="$TMP_ROOT/opencode2-shared"
+  fakebin=$(fm_fakebin "$dir")
+  mkdir -p "$dir/state"
+  write_opencode2_ps "$fakebin"
+  argv0s="$dir/argv0s"
+
+  # Matcher direct, structured argv[0] explicit: the shared service is the
+  # opencode whose first positional word after the argv[0] prefix is `serve`
+  # with `--service` in the option region that follows it.
+  if lib_eval "$fakebin" "fm_harness_process_matches 'opencode' 'opencode serve --service --hostname 127.0.0.1 --port 4096' 'opencode'"; then
+    fail "the shared service (serve --service) was accepted as a harness"
+  fi
+  if lib_eval "$fakebin" "fm_harness_process_matches 'opencode' 'opencode --print-logs serve --service --port 4096' 'opencode'"; then
+    fail "the shared service was accepted when other flags precede serve"
+  fi
+  if lib_eval "$fakebin" "fm_harness_process_matches 'opencode' '$OC2_SPACED_OPENCODE serve --service' '$OC2_SPACED_OPENCODE'"; then
+    fail "the shared service under a spaced install path was accepted from its structured argv[0]"
+  fi
+  if lib_eval "$fakebin" "fm_harness_process_matches 'bash' 'opencode serve --service' 'opencode'"; then
+    fail "the shared service identified only by its argv[0] was accepted as a harness"
+  fi
+
+  # Guards: a plain serve stays a session in both install-path shapes, and a
+  # --standalone prompt whose first positional is not `serve` is never the
+  # shared service however its text mentions --service.
+  lib_eval "$fakebin" "fm_harness_process_matches 'opencode' 'opencode serve --hostname 127.0.0.1 --port 33147' 'opencode'" \
+    || fail "a plain opencode serve (the T3 form) was refused as a harness"
+  lib_eval "$fakebin" "fm_harness_process_matches 'opencode' '$OC2_SPACED_OPENCODE serve --hostname 127.0.0.1 --port 33147' '$OC2_SPACED_OPENCODE'" \
+    || fail "a plain serve under a spaced install path was refused as a harness"
+  lib_eval "$fakebin" "fm_harness_process_matches 'opencode' 'opencode --standalone explain the --service flag and the serve subcommand' 'opencode'" \
+    || fail "a --standalone prompt mentioning --service was refused as a harness"
+
+  # Ancestry, plain serve directly above the tool shell: the anchor is the
+  # serve pid and a lock on it is owned by this session.
+  write_opencode2_argv0s "$argv0s" direct-serve
+  got=$(FM_TEST_OC2_SHAPE=direct-serve FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" 'fm_session_lock_anchor_pid') \
+    || fail "direct-serve: a plain serve directly above the tool shell resolved no anchor"
+  [ "$got" = 840 ] || fail "direct-serve: the anchor is '$got', expected the serve pid 840"
+  printf '840\n' > "$dir/state/.lock"
+  FM_TEST_OC2_SHAPE=direct-serve FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" "fm_session_lock_owned_by_self '$dir/state'" \
+    || fail "direct-serve: a lock on the plain serve was not owned by this session"
+
+  # Ancestry under the shared service: the walk ends there with the named
+  # flag raised. The TUI above the service is a live harness, so a walk that
+  # climbed past the service would elect another session's TUI.
+  write_opencode2_argv0s "$argv0s" pty-service
+  FM_TEST_OC2_SHAPE=pty-service FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" 'fm_harness_pid_alive 870' \
+    || fail "pty-service: the fixture TUI above the service is not a harness, so the walk checks prove nothing"
+  if got=$(FM_TEST_OC2_SHAPE=pty-service FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" 'fm_harness_ancestry_pids'); then
+    fail "pty-service: a tool shell under the shared service resolved a session: $got"
+  fi
+  FM_TEST_OC2_SHAPE=pty-service FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" \
+    'fm_harness_ancestry_pids >/dev/null; [ "${FM_HARNESS_ANCESTRY_SHARED_SERVICE:-}" = 1 ]' \
+    || fail "pty-service: the walk did not report that it stopped at the shared service (FM_HARNESS_ANCESTRY_SHARED_SERVICE)"
+  if FM_TEST_OC2_SHAPE=pty-service FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" 'fm_session_lock_anchor_pid' >/dev/null; then
+    fail "pty-service: an anchor pid resolved under the shared service"
+  fi
+  for pid in 860 830; do
+    if FM_TEST_OC2_SHAPE=pty-service FM_TEST_PROC_ARGV0_FILE="$argv0s" lib_eval "$fakebin" "fm_session_lock_pid_blocks_reclaim $pid"; then
+      fail "pty-service: a lock left by a session under the shared service (pid $pid) still blocks reclaim"
+    fi
+  done
+  pass "session-lock: OpenCode 2's shared background service is never a session and ends the ancestry walk"
 }
 
 # A recorded owner pid can come back after a reboot as a thread id inside some
@@ -1117,6 +1361,167 @@ test_e2e_daemon_parented_version_named_session_keeps_its_lock() {
   pass "session-lock e2e: a version-named session under a harness-named daemon keeps its own lock"
 }
 
+# --- end-to-end layer: OpenCode 2's PTY helper chain, real processes ---------
+#
+# Every link is a real process named the way OpenCode 2 names it: a bash
+# symlinked as opencode runs the TUI and serve scripts, a bash symlinked as
+# opencode-pty under an opencode/bin tree runs the helper, and the helper
+# runs the tool shell that takes the lock with the real bin/fm-lock.sh and
+# then proves ownership through the real library. The shared-service link is
+# exec -a'd so its argv is exactly "opencode -s serve --service" (a script's
+# argv would interpose the script path where a native binary has none);
+# FM_OC_SHARED selects it over the plain T3-form serve. FM_OC_LEGACY makes
+# the helper record its own pid in the lock first, the record a pre-fix
+# session under opencode-pty leaves behind.
+OC2_E2E_PIDS=()
+
+make_opencode2_e2e_home() {  # <dir>
+  local dir=$1
+  mkdir -p "$dir/home/state" "$dir/cache/opencode/bin/opencode-pty/1.0" "$dir/bin"
+  ln -s /bin/bash "$dir/cache/opencode/bin/opencode-pty/1.0/opencode-pty"
+  ln -s /bin/bash "$dir/bin/opencode"
+  cat > "$dir/tool.sh" <<'SH'
+#!/usr/bin/env bash
+"$FM_OC_LOCK" > "$FM_OC_DIR/lock.out" 2>&1
+printf '%s\n' "$?" > "$FM_OC_DIR/lock.rc"
+( . "$FM_OC_LIB" && fm_session_lock_owned_by_self "$FM_HOME/state" ) > "$FM_OC_DIR/owned.out" 2>&1
+printf '%s\n' "$?" > "$FM_OC_DIR/owned.rc"
+exit 0
+SH
+  cat > "$dir/pty.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$$" > "$FM_OC_DIR/pty-pid"
+if [ "${FM_OC_LEGACY:-0}" = 1 ]; then
+  printf '%s\n' "$$" > "$FM_HOME/state/.lock"
+  printf '%s\n' "$$" > "$FM_OC_DIR/legacy-pid"
+fi
+"$FM_OC_BASH" "$FM_OC_DIR/tool.sh" </dev/null
+exit 0
+SH
+  cat > "$dir/serve.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$$" > "$FM_OC_DIR/serve-pid"
+"$FM_OC_DIR/cache/opencode/bin/opencode-pty/1.0/opencode-pty" "$FM_OC_DIR/pty.sh" daemon --runtime-dir "$FM_OC_DIR/pty" --name fixture </dev/null
+exit 0
+SH
+  cat > "$dir/shared-body.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$$" > "$FM_OC_DIR/serve-pid"
+"$FM_OC_DIR/cache/opencode/bin/opencode-pty/1.0/opencode-pty" "$FM_OC_DIR/pty.sh" daemon --runtime-dir "$FM_OC_DIR/pty" --name fixture </dev/null
+exit 0
+SH
+  cat > "$dir/shared-launch.sh" <<'SH'
+#!/usr/bin/env bash
+exec -a opencode /bin/bash -s serve --service < "$FM_OC_DIR/shared-body.sh"
+SH
+  cat > "$dir/tui.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$$" > "$FM_OC_DIR/tui-pid"
+if [ "${FM_OC_SHARED:-0}" = 1 ]; then
+  "$FM_OC_DIR/shared-launch.sh" </dev/null
+else
+  "$FM_OC_OPENCODE" "$FM_OC_DIR/serve.sh" serve --hostname 127.0.0.1 --port 33147 </dev/null
+fi
+printf '%s\n' "$?" > "$FM_OC_DIR/host.rc"
+while [ ! -e "$FM_OC_DIR/stop" ] && [ "$SECONDS" -lt "${FM_TEST_STUB_MAX_BLOCK_SECONDS:-120}" ]; do sleep 0.05; done
+exit 0
+SH
+  chmod +x "$dir/tool.sh" "$dir/pty.sh" "$dir/serve.sh" "$dir/shared-body.sh" "$dir/shared-launch.sh" "$dir/tui.sh"
+}
+
+run_opencode2_e2e() {  # <dir> <shared> <legacy>
+  local dir=$1
+  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID \
+    FM_HOME="$dir/home" FM_OC_DIR="$dir" FM_OC_LOCK="$ROOT/bin/fm-lock.sh" FM_OC_LIB="$LIB" \
+    FM_OC_BASH="$(command -v bash)" FM_OC_OPENCODE="$dir/bin/opencode" \
+    FM_OC_SHARED="$2" FM_OC_LEGACY="$3" \
+    "$dir/bin/opencode" "$dir/tui.sh" --standalone </dev/null &
+  OC2_E2E_PIDS+=("$!")
+  BG_FIXTURE_PIDS+=("$!")
+  wait_for_file "$dir/host.rc" "the OpenCode 2 fixture host"
+}
+
+stop_opencode2_e2e() {  # <dir>
+  local pid
+  : > "$1/stop"
+  for pid in ${OC2_E2E_PIDS[@]+"${OC2_E2E_PIDS[@]}"}; do
+    wait "$pid" 2>/dev/null || true
+  done
+  OC2_E2E_PIDS=()
+}
+
+oc2_e2e_value() {  # <dir> <file>
+  [ -f "$1/$2" ] || { printf ''; return; }
+  tr -d '[:space:]' < "$1/$2"
+}
+
+test_e2e_opencode2_session_anchors_on_serve_above_pty() {
+  local dir serve pty lock lock_rc owned_rc
+  dir="$TMP_ROOT/e2e-opencode2-anchor"
+  make_opencode2_e2e_home "$dir"
+  run_opencode2_e2e "$dir" 0 0
+  serve=$(oc2_e2e_value "$dir" serve-pid)
+  pty=$(oc2_e2e_value "$dir" pty-pid)
+  lock=$(oc2_e2e_value "$dir" home/state/.lock)
+  lock_rc=$(oc2_e2e_value "$dir" lock.rc)
+  owned_rc=$(oc2_e2e_value "$dir" owned.rc)
+  stop_opencode2_e2e "$dir"
+  [ -n "$serve" ] && [ -n "$pty" ] && [ "$serve" != "$pty" ] \
+    || fail "the fixture did not produce distinct serve and PTY helper pids: serve='$serve' pty='$pty'"
+  expect_code 0 "$lock_rc" "the session under the PTY helper did not take the lock: $(cat "$dir/lock.out" 2>/dev/null)"
+  [ "$lock" = "$serve" ] \
+    || fail "the lock anchors on pid '$lock', expected the serve pid $serve above the PTY helper $pty"
+  expect_code 0 "$owned_rc" "the session did not own a lock anchored on the serve above its PTY helper"
+  pass "session-lock e2e: a session under a real opencode-pty helper anchors its lock on the serve pid and owns it"
+}
+
+test_e2e_opencode2_legacy_pty_lock_is_reclaimed_by_successor() {
+  local dir serve pty legacy lock lock_rc owned_rc
+  dir="$TMP_ROOT/e2e-opencode2-legacy-pty-lock"
+  make_opencode2_e2e_home "$dir"
+  run_opencode2_e2e "$dir" 0 1
+  serve=$(oc2_e2e_value "$dir" serve-pid)
+  pty=$(oc2_e2e_value "$dir" pty-pid)
+  legacy=$(oc2_e2e_value "$dir" legacy-pid)
+  lock=$(oc2_e2e_value "$dir" home/state/.lock)
+  lock_rc=$(oc2_e2e_value "$dir" lock.rc)
+  owned_rc=$(oc2_e2e_value "$dir" owned.rc)
+  stop_opencode2_e2e "$dir"
+  [ "$legacy" = "$pty" ] && [ -n "$legacy" ] && [ "$legacy" != "$serve" ] \
+    || fail "the fixture legacy lock does not name the live PTY helper: legacy='$legacy' pty='$pty' serve='$serve'"
+  expect_code 0 "$lock_rc" "the successor session did not acquire over the legacy PTY-helper lock: $(cat "$dir/lock.out" 2>/dev/null)"
+  [ "$lock" = "$serve" ] \
+    || fail "the successor's lock anchors on '$lock', expected the serve pid $serve reclaiming the legacy PTY-helper pid $legacy"
+  expect_code 0 "$owned_rc" "the successor did not own the reclaimed serve-anchored lock"
+  pass "session-lock e2e: a successor reclaims a legacy lock recorded on a live opencode-pty pid and anchors on the serve"
+}
+
+test_e2e_opencode2_shared_service_session_is_refused() {
+  local dir serve pty tui lock_rc live_rc expected
+  dir="$TMP_ROOT/e2e-opencode2-shared-service"
+  make_opencode2_e2e_home "$dir"
+  run_opencode2_e2e "$dir" 1 0
+  serve=$(oc2_e2e_value "$dir" serve-pid)
+  pty=$(oc2_e2e_value "$dir" pty-pid)
+  tui=$(oc2_e2e_value "$dir" tui-pid)
+  lock_rc=$(oc2_e2e_value "$dir" lock.rc)
+  # The TUI above the service is still a live harness while it waits on the
+  # stop file, so the refusal must come from stopping at the service.
+  live_rc=0
+  bash -c '. "$1"; fm_harness_pid_alive "$2"' _ "$LIB" "$tui" || live_rc=$?
+  stop_opencode2_e2e "$dir"
+  [ "$live_rc" -eq 0 ] \
+    || fail "the fixture TUI above the shared service is not a live harness (pid '$tui'), so the refusal proves nothing"
+  [ -n "$serve" ] && [ -n "$pty" ] && [ "$serve" != "$pty" ] \
+    || fail "the fixture did not produce distinct shared-service and PTY helper pids: serve='$serve' pty='$pty'"
+  expect_code 1 "$lock_rc" "fm-lock.sh under the shared service took the lock: $(cat "$dir/lock.out" 2>/dev/null)"
+  expected="error: this session runs under OpenCode's shared background service, which hosts every attached session and is never one; start the OpenCode TUI as \`opencode --standalone\`; operate read-only until resolved"
+  grep -Fqx -- "$expected" "$dir/lock.out" \
+    || fail "the shared-service refusal is not upstream #8509's named text verbatim: $(cat "$dir/lock.out" 2>/dev/null)"
+  assert_absent "$dir/home/state/.lock" "a session under the shared service wrote the lock"
+  pass "session-lock e2e: fm-lock.sh under a shared-service-shaped ancestor refuses with the cause named and writes no lock"
+}
+
 # --- end-to-end layer: a background session whose helper chain is recycled ---
 #
 # The topology the four issue reports (#3902, #2314, #3398, #4066) recorded with
@@ -1871,6 +2276,8 @@ test_bun_run_omp_is_identified_on_both_platforms
 test_ordinary_paths_are_never_harness_processes
 test_harness_beyond_a_gap_never_owns_the_lock
 test_competing_version_named_session_is_seen_as_live
+test_opencode2_pty_helper_is_never_the_session
+test_opencode2_shared_service_is_never_a_session
 test_thread_id_of_a_live_process_is_not_a_lock_owner
 test_same_session_id_owns_a_recycled_background_chain
 test_anchor_pid_is_the_model_loop_process_only_for_a_trusted_id
@@ -1888,6 +2295,9 @@ test_cygwin_ps_without_o_still_resolves_a_local_harness
 test_e2e_version_named_session_claims_the_home
 test_e2e_daemon_parented_session_claims_the_home
 test_e2e_daemon_parented_version_named_session_keeps_its_lock
+test_e2e_opencode2_session_anchors_on_serve_above_pty
+test_e2e_opencode2_legacy_pty_lock_is_reclaimed_by_successor
+test_e2e_opencode2_shared_service_session_is_refused
 test_e2e_background_session_keeps_its_lock_across_a_recycled_chain
 test_same_session_confirmation_refreshes_rekeyed_id_under_claim_lock
 test_same_session_confirmation_does_not_steal_after_wait
