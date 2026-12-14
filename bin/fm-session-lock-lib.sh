@@ -756,6 +756,7 @@ fm_agy_sandbox_session_pid() {  # <pid>
 FM_HARNESS_ANCESTRY_SHARED_SERVICE=0
 fm_harness_ancestry_pids() {
   local pid=$$ extending=0 printed=0
+  # shellcheck disable=SC2034 # Output global, read by refusal callers and tests.
   FM_HARNESS_ANCESTRY_SHARED_SERVICE=0
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
     fm_proc_info "$pid" || break
@@ -775,6 +776,7 @@ fm_harness_ancestry_pids() {
     elif [ "$extending" -eq 1 ]; then
       break
     elif fm_opencode_shared_service "$FM_PROC_COMM" "$FM_PROC_ARGS" "$FM_PROC_ARGV0"; then
+      # shellcheck disable=SC2034 # Output global, read by refusal callers and tests.
       FM_HARNESS_ANCESTRY_SHARED_SERVICE=1
       break
     fi
