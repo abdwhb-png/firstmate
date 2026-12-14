@@ -561,6 +561,7 @@ function controllerFor(paths) {
 }
 
 export const FmPrimaryWatchArm = async ({ client, directory, worktree }) => {
+  if (process.env.FM_TASK_ID) return {};
   const root = worktree ? resolvePath(worktree) : await resolveRoot(directory);
   const paths = effectivePaths(root);
   const controller = controllerFor(paths);
@@ -613,5 +614,8 @@ function installWatchArm(ctx) {
 export default {
   id: "fm.primary.watch-arm",
   server: FmPrimaryWatchArm,
-  setup: installWatchArm,
+  setup(ctx) {
+    if (process.env.FM_TASK_ID) return;
+    return installWatchArm(ctx);
+  },
 };

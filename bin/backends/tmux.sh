@@ -399,6 +399,19 @@ fm_backend_tmux_foreground_argv0s() {  # <target>
       done
 }
 
+# True when foreground pid $1 is agy, including its sandbox `exe`. That name
+# needs argv[0] evidence (bin/fm-agy-process-lib.sh), and an install path with
+# a space splits in flattened ps output, so the structured argv[0] is read
+# from procfs.
+fm_backend_tmux_pid_is_agy() {  # <pid>
+  local pid=$1 proc_root=${FM_PROC_ROOT_OVERRIDE:-/proc} comm argv0=
+  [ -r "$proc_root/$pid/cmdline" ] || return 1
+  IFS= read -r -d '' argv0 < "$proc_root/$pid/cmdline" || true
+  [ -n "$argv0" ] || return 1
+  comm=$(LC_ALL=C ps -p "$pid" -o comm= 2>/dev/null) || return 1
+  fm_agy_process_matches "$comm" "$argv0"
+}
+
 # fm_backend_tmux_agent_state: recovery-grade harness-agent state for one
 # recorded target. See bin/fm-backend.sh's fm_backend_agent_state for the
 # shared state vocabulary and docs/tmux-backend.md "Agent liveness probe" for
@@ -467,7 +480,9 @@ $argv0s
 EOF
 
   # The shared process owner handles interpreted harnesses. Passing the PID
-  # preserves script paths with spaces instead of trusting their ps prefix.
+  # preserves script paths with spaces instead of trusting their ps prefix;
+  # the per-harness PID probes preserve argv boundaries the same way for a
+  # Gemini, Hermes, or agy script path containing whitespace.
   pids=$(fm_backend_tmux_foreground_pids "$target")
   if [ -n "$pids" ]; then
     while IFS= read -r pid; do
@@ -476,7 +491,9 @@ EOF
       if [ ! -r "/proc/$pid/cmdline" ]; then
         args=$(LC_ALL=C ps -p "$pid" -o args= 2>/dev/null) || args=
       fi
-      if [ "$(fm_agent_process_classify '' '' "$args" "$pid")" = agent ]; then
+      if [ "$(fm_agent_process_classify '' '' "$args" "$pid")" = agent ] \
+        || fm_gemini_pid_is_gemini "$pid" || fm_hermes_process_matches '' "$pid" \
+        || fm_backend_tmux_pid_is_agy "$pid"; then
         printf 'alive'
         return 0
       fi
